@@ -1,6 +1,6 @@
 [package]
 name = "wk3s"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Lightweight macOS-native Kubernetes/k3s-inspired declarative WASI cluster & Caddy Ingress controller"
 license = "MIT"

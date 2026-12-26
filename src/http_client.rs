@@ -33,10 +33,11 @@ pub async fn send_loopback_http(
         let payload = body.unwrap_or(&[]);
 
         let mut req = format!(
-            "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nUser-Agent: wk3s/0.1.0\r\n",
+            "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nUser-Agent: wk3s/{}\r\n",
             method.trim().to_uppercase(),
             norm_path,
-            port
+            port,
+            env!("CARGO_PKG_VERSION")
         );
         let mut has_content_length = false;
         for (k, v) in headers {
@@ -48,7 +49,11 @@ pub async fn send_loopback_http(
             }
             req.push_str(&format!("{}: {}\r\n", k.trim(), v.trim()));
         }
-        if !has_content_length && (!payload.is_empty() || method.eq_ignore_ascii_case("POST") || method.eq_ignore_ascii_case("PUT")) {
+        if !has_content_length
+            && (!payload.is_empty()
+                || method.eq_ignore_ascii_case("POST")
+                || method.eq_ignore_ascii_case("PUT"))
+        {
             req.push_str(&format!("Content-Length: {}\r\n", payload.len()));
         }
         req.push_str("\r\n");

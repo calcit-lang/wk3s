@@ -44,6 +44,31 @@ const STATEFULSET_PORT_END: u16 = 31999;
 pub const MAX_LOG_FILE_BYTES: u64 = 20 * 1024 * 1024;
 pub const MAX_PRE_MIGRATE_BACKUPS: usize = 5;
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct UnionidBackupEntry {
+    pub filename: String,
+    pub size_bytes: u64,
+    pub modified_at: String,
+    pub db_name: String,
+    pub stateful_set: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct UnionidDatabaseTarget {
+    pub stateful_set: String,
+    pub db_name: String,
+    pub db_path: String,
+    pub db_exists: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct UnionidBackupsListing {
+    pub namespace: String,
+    pub has_unionid: bool,
+    pub databases: Vec<UnionidDatabaseTarget>,
+    pub backups: Vec<UnionidBackupEntry>,
+}
+
 pub struct DaemonController {
     pub paths: Wk3sPaths,
     pub state: ClusterState,
@@ -1141,6 +1166,171 @@ impl DaemonController {
         }
 
         Ok(String::new())
+    }
+
+    pub fn list_unionid_backups(&self, namespace: &str) -> UnionidBackupsListing {
+        let mut databases = Vec::new();
+        let mut scored_backups: Vec<(std::time::SystemTime, UnionidBackupEntry)> = Vec::new();
+        let mut seen_backup_paths = BTreeSet::new();
+
+        for (key, sts) in &self.state.stateful_sets {
+            let (ns, sts_name) = split_ns_key(key);
+            if ns != namespace {
+                continue;
+            }
+            if sts.resource.spec.runtime != "unionid" && sts.resource.spec.unionid.is_none() {
+                continue;
+            }
+            let Some(u) = &sts.resource.spec.unionid else {
+                continue;
+            };
+            let db_path = Path::new(&u.db_path);
+            let db_name = db_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("database.redb")
+                .to_string();
+            let stem = db_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("database");
+            let ext = db_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("redb");
+
+            databases.push(UnionidDatabaseTarget {
+                stateful_set: sts_name.to_string(),
+                db_name: db_name.clone(),
+                db_path: u.db_path.clone(),
+                db_exists: db_path.is_file(),
+            });
+
+            let db_parent = db_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let backups_dir = db_parent.join("backups");
+            let prefix = format!("{}-", stem);
+            let suffix = format!(".{}", ext);
+
+            if let Ok(entries) = fs::read_dir(&backups_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if !fname.starts_with(&prefix) || !fname.ends_with(&suffix) {
+                        continue;
+                    }
+                    let canon_key = path.to_string_lossy().into_owned();
+                    if !seen_backup_paths.insert(canon_key) {
+                        continue;
+                    }
+                    if let Ok(meta) = fs::metadata(&path) {
+                        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                        let modified_at = DateTime::<Utc>::from(mtime)
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                        scored_backups.push((
+                            mtime,
+                            UnionidBackupEntry {
+                                filename: fname.to_string(),
+                                size_bytes: meta.len(),
+                                modified_at,
+                                db_name: db_name.clone(),
+                                stateful_set: sts_name.to_string(),
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Sort newest first
+        scored_backups
+            .sort_by(|(ta, ea), (tb, eb)| tb.cmp(ta).then_with(|| eb.filename.cmp(&ea.filename)));
+
+        UnionidBackupsListing {
+            namespace: namespace.to_string(),
+            has_unionid: !databases.is_empty(),
+            databases,
+            backups: scored_backups.into_iter().map(|(_, e)| e).collect(),
+        }
+    }
+
+    pub fn backup_unionid_databases(
+        &self,
+        namespace: &str,
+        sts_name_filter: Option<&str>,
+    ) -> Result<Vec<UnionidBackupEntry>> {
+        let target_filter = sts_name_filter.map(str::trim).filter(|s| !s.is_empty());
+        let mut matched_any = false;
+        let mut created = Vec::new();
+
+        for (key, sts) in &self.state.stateful_sets {
+            let (ns, sts_name) = split_ns_key(key);
+            if ns != namespace {
+                continue;
+            }
+            if let Some(target_name) = target_filter {
+                if sts_name != target_name {
+                    continue;
+                }
+            }
+            let Some(u) = &sts.resource.spec.unionid else {
+                continue;
+            };
+            matched_any = true;
+            let db_path = Path::new(&u.db_path);
+            let db_name = db_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("database.redb")
+                .to_string();
+
+            if let Some(backup_path) = backup_redb_file(db_path, "snapshot", None)? {
+                let meta = fs::metadata(&backup_path)
+                    .with_context(|| format!("failed to stat {}", backup_path.display()))?;
+                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                let modified_at =
+                    DateTime::<Utc>::from(mtime).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                let filename = backup_path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                created.push(UnionidBackupEntry {
+                    filename,
+                    size_bytes: meta.len(),
+                    modified_at,
+                    db_name,
+                    stateful_set: sts_name.to_string(),
+                });
+            }
+        }
+
+        if !matched_any {
+            if let Some(name) = target_filter {
+                bail!(
+                    "no unionid StatefulSet '{}' found in namespace '{}'",
+                    name,
+                    namespace
+                );
+            }
+            bail!("no unionid StatefulSet found in namespace '{}'", namespace);
+        }
+
+        if created.is_empty() {
+            bail!(
+                "unionid database file does not exist on disk yet in namespace '{}' (start the StatefulSet first to initialize it)",
+                namespace
+            );
+        }
+
+        Ok(created)
     }
 
     // ========================================================================

@@ -468,6 +468,61 @@
       color: var(--red-text);
       font-weight: 600;
     }
+    .tag-metric {
+      background: #f8fafc;
+      border-color: var(--border);
+      color: var(--muted);
+      font-family: "SF Mono", ui-monospace, Menlo, monospace;
+      font-size: 11px;
+      font-weight: 500;
+    }
+
+    .sidebar-telemetry-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 11px;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.72);
+      border: 1px solid var(--border);
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+    .sidebar-telemetry-val {
+      font-family: "SF Mono", ui-monospace, Menlo, monospace;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text-secondary);
+    }
+
+    .backup-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 170px;
+      overflow-y: auto;
+    }
+    .backup-item {
+      padding: 7px 9px;
+      border-radius: 7px;
+      background: var(--card-subtle);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .backup-item-name {
+      font-family: "SF Mono", ui-monospace, Menlo, monospace;
+      font-size: 11px;
+      color: var(--text);
+      word-break: break-all;
+    }
+    .backup-item-meta {
+      display: flex;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--muted);
+    }
 
     /* Buttons */
     .btn {
@@ -815,6 +870,18 @@
       </div>
 
       <div class="sidebar-footer">
+        <div class="sidebar-telemetry-row" id="sidebarRssCard" title="工作负载进程 + Caddy 网关常驻内存总计 (RSS)">
+          <span>集群内存 (RSS)</span>
+          <span class="sidebar-telemetry-val" id="sidebarRssValue">-</span>
+        </div>
+        <div class="sync-switch-card" id="launchdSwitchCard" title="管理 macOS LaunchAgent (org.calcit-lang.wk3s) 登录自动拉起集群">
+          <label class="sync-switch-label">
+            <input type="checkbox" id="launchdCheckbox" onchange="toggleLaunchdAutostart(this.checked)" />
+            <span>macOS 登录开机自启</span>
+            <span class="tag" id="launchdStatusBadge" style="margin-left:auto;font-size:10.5px;padding:0 6px">-</span>
+          </label>
+          <div class="sync-switch-hint" id="launchdHint">LaunchAgent (org.calcit-lang.wk3s)</div>
+        </div>
         <div class="sync-switch-card" id="syncSwitchCard" title="开启后，在网页启停服务、修改域名或切换定时任务会直接同步写回本地 manifests 目录">
           <label class="sync-switch-label">
             <input type="checkbox" id="autoSyncCheckbox" checked />
@@ -908,6 +975,9 @@
     let cachedK8sNs = '';
     let cachedK8sPrefix = localStorage.getItem('wk3s_k8s_image_prefix') || 'ghcr.io/example/apps';
     let cachedK8sYaml = '';
+    let cachedBackupsNs = '';
+    let cachedBackupsData = null;
+    let backupCreating = false;
 
     const autoSyncEl = document.getElementById('autoSyncCheckbox');
     const savedAutoSync = localStorage.getItem('wk3s_auto_sync');
@@ -939,6 +1009,25 @@
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;');
+    }
+
+    function formatByteSize(bytes) {
+      const n = Number(bytes || 0);
+      if (n >= 1024 * 1024) {
+        return (n / (1024 * 1024)).toFixed(2) + ' MB';
+      }
+      if (n >= 1024) {
+        return (n / 1024).toFixed(1) + ' KB';
+      }
+      return n + ' B';
+    }
+
+    function formatTimestamp(iso) {
+      if (!iso) return '-';
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return String(iso);
+      const pad = v => String(v).padStart(2, '0');
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
     }
 
     function workloadKey(w) {
@@ -1062,6 +1151,7 @@
         cachedLogsKey = '';
         cachedYamlNs = '';
         cachedK8sNs = '';
+        cachedBackupsNs = '';
       }
       if (latestState && latestSync) {
         renderCenter(latestState, latestSync);
@@ -1079,10 +1169,49 @@
 
     function renderSidebar(st, sync) {
       const caddyOk = Boolean(st.caddy_pid);
+      const totalRssSuffix = (st.total_rss_bytes > 0 && st.total_rss_mb)
+        ? ` · ${esc(st.total_rss_mb)}`
+        : '';
       document.getElementById('sidebarGatewaySub').innerHTML = `
         <span class="dot ${caddyOk ? 'dot-green' : 'dot-amber'}"></span>
-        <span>${caddyOk ? `Caddy :${st.gateway_port} · ${esc(st.uptime)}` : '网关未启动'}</span>
+        <span>${caddyOk ? `Caddy :${st.gateway_port} · ${esc(st.uptime)}${totalRssSuffix}` : '网关未启动'}</span>
       `;
+
+      const rssValEl = document.getElementById('sidebarRssValue');
+      const rssCardEl = document.getElementById('sidebarRssCard');
+      if (rssValEl) {
+        rssValEl.textContent = st.total_rss_mb || '0.0 MB';
+      }
+      if (rssCardEl) {
+        const wMb = st.workloads_rss_mb || '0.0 MB';
+        const cMb = st.caddy_rss_mb || '0.0 MB';
+        rssCardEl.title = `工作负载进程 ${wMb} + Caddy 网关 ${cMb}`;
+      }
+
+      const ld = st.launchd || {};
+      const ldCheck = document.getElementById('launchdCheckbox');
+      const ldBadge = document.getElementById('launchdStatusBadge');
+      const ldHint = document.getElementById('launchdHint');
+      const ldCard = document.getElementById('launchdSwitchCard');
+      if (ldCheck && !ldCheck.disabled) {
+        ldCheck.checked = Boolean(ld.installed);
+      }
+      if (ldBadge) {
+        if (ld.installed) {
+          ldBadge.textContent = '已开启';
+          ldBadge.className = 'tag tag-running';
+        } else {
+          ldBadge.textContent = '未开启';
+          ldBadge.className = 'tag tag-stopped';
+        }
+      }
+      if (ldHint) {
+        ldHint.textContent = `LaunchAgent (${ld.label || 'org.calcit-lang.wk3s'})`;
+      }
+      if (ldCard && ld.plist_path) {
+        ldCard.title = `LaunchAgent 清单: ${ld.plist_path}${ld.loaded ? ' (已加载)' : ''}`;
+      }
+
       document.getElementById('servicesDirHint').textContent = sync.manifests_dir;
       const syncCard = document.getElementById('syncSwitchCard');
       if (syncCard && sync.manifests_dir) {
@@ -1240,6 +1369,10 @@
               ? `<span class="tag tag-warn">● 待写回 (${esc(w.mapped_file)})</span>`
               : `<span>${esc(w.mapped_file)}</span>`);
 
+        const metricPillHtml = (!isStopped && w.rss_mb)
+          ? `<span class="tag tag-metric" title="常驻内存 RSS${typeof w.cpu_percent === 'number' ? ' · CPU ' + w.cpu_percent.toFixed(1) + '%' : ''}">${esc(w.rss_mb)}${(typeof w.cpu_percent === 'number' && w.cpu_percent >= 0.1) ? ' · ' + w.cpu_percent.toFixed(1) + '%' : ''}</span>`
+          : '';
+
         return `
           <div class="s-card ${isSelected ? 'selected' : ''} ${isStopped ? 'stopped' : ''}" onclick="selectWorkload('${esc(key)}')">
             <div class="s-row-top">
@@ -1249,6 +1382,7 @@
                 <span class="tag">${esc(w.namespace)}</span>
                 <span class="tag">${esc(w.runtime)}</span>
                 <span class="tag ${badge.tag}">${esc(badge.cardLabel)}</span>
+                ${metricPillHtml}
               </div>
               <div style="display:flex;gap:6px;align-items:center" onclick="event.stopPropagation()">
                 ${isStopped
@@ -1467,6 +1601,51 @@
 
         const artifactPath = w.kind === 'StatefulSet' ? (w.db_path || w.wasm || '-') : (w.wasm || '-');
         const artifactLabel = (w.kind === 'StatefulSet' && w.db_path) ? '数据库路径' : 'Wasm 组件';
+        const rssCpuText = (!isStopped && w.rss_mb)
+          ? `${esc(w.rss_mb)} · CPU ${(typeof w.cpu_percent === 'number' ? w.cpu_percent : 0).toFixed(1)}%`
+          : (isStopped ? '已停止 (0 MB)' : '-');
+
+        const nsUnionidSts = (st.workloads || []).filter(
+          item => item.namespace === w.namespace && item.kind === 'StatefulSet' && item.runtime === 'unionid'
+        );
+        let unionidBackupCardHtml = '';
+        if (nsUnionidSts.length > 0) {
+          if (forceFetch || cachedBackupsNs !== w.namespace || !cachedBackupsData) {
+            try {
+              cachedBackupsData = await apiJson('/api/backups?namespace=' + encodeURIComponent(w.namespace));
+              cachedBackupsNs = w.namespace;
+            } catch (err) {
+              cachedBackupsData = { backups: [], error: err.message };
+              cachedBackupsNs = w.namespace;
+            }
+          }
+          const targetStsName = (w.kind === 'StatefulSet' && w.runtime === 'unionid') ? w.name : '';
+          const backupsList = (cachedBackupsData && cachedBackupsData.backups) || [];
+          const backupsItemsHtml = backupsList.length > 0
+            ? `<div class="backup-list">${backupsList.slice(0, 8).map(b => `
+                <div class="backup-item">
+                  <div class="backup-item-name">${esc(b.filename)}</div>
+                  <div class="backup-item-meta">
+                    <span>${esc(formatByteSize(b.size_bytes))}</span>
+                    <span>${esc(formatTimestamp(b.modified_at))}</span>
+                  </div>
+                </div>
+              `).join('')}</div>`
+            : `<div style="font-size:11.5px;color:var(--muted)">暂无快照备份记录（迁移前或点击上方按钮会自动保存到 <code>backups/</code> 目录）。</div>`;
+
+          unionidBackupCardHtml = `
+            <div class="insp-card">
+              <div class="insp-card-title">
+                <span>数据库快照备份 (Unionid Redb)</span>
+                <span class="tag">${backupsList.length} 份</span>
+              </div>
+              <div style="display:flex;gap:6px;align-items:center">
+                <button class="btn btn-xs btn-primary" ${backupCreating ? 'disabled' : ''} onclick="createUnionidBackup('${esc(w.namespace)}', '${esc(targetStsName)}')">${backupCreating ? '正在备份...' : '立即创建快照备份'}</button>
+              </div>
+              ${backupsItemsHtml}
+            </div>
+          `;
+        }
 
         bodyEl.innerHTML = `
           ${crashAlertHtml}
@@ -1487,10 +1666,13 @@
             <div class="kv-list" style="margin-top:4px">
               <div class="kv-row"><span class="kv-key">内部端点</span><span class="kv-val">${esc(w.endpoint)}</span></div>
               <div class="kv-row"><span class="kv-key">进程 PID</span><span class="kv-val">${w.pid ? `${w.pid} (重启 ${w.restarts})` : '未启动'}</span></div>
+              <div class="kv-row"><span class="kv-key">内存 / CPU</span><span class="kv-val">${rssCpuText}</span></div>
               ${w.upstreams ? `<div class="kv-row"><span class="kv-key">上游绑定</span><span class="kv-val">${esc(w.upstreams)}</span></div>` : ''}
               <div class="kv-row"><span class="kv-key">${artifactLabel}</span><span class="kv-val">${esc(artifactPath)}</span></div>
             </div>
           </div>
+
+          ${unionidBackupCardHtml}
 
           <div class="insp-card">
             <div class="insp-card-title">
@@ -1722,6 +1904,52 @@
         showToast('已按 services/manifests 磁盘配置重新对齐');
       } catch (err) {
         showToast('重新加载失败: ' + err.message, true);
+      }
+    }
+
+    async function createUnionidBackup(namespace, name) {
+      if (backupCreating) return;
+      backupCreating = true;
+      if (latestState && latestSync) {
+        await renderInspector(latestState, latestSync, false);
+      }
+      try {
+        const body = { namespace };
+        if (name) body.name = name;
+        const res = await apiJson('/api/workloads/backup', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        });
+        cachedBackupsNs = '';
+        cachedBackupsData = null;
+        showToast(`已创建快照: ${res.filename || ''} (${formatByteSize(res.size_bytes || 0)})`);
+      } catch (err) {
+        showToast('创建快照失败: ' + err.message, true);
+      } finally {
+        backupCreating = false;
+        await refreshAll(false);
+      }
+    }
+
+    async function toggleLaunchdAutostart(enabled) {
+      const ldCheck = document.getElementById('launchdCheckbox');
+      if (ldCheck) ldCheck.disabled = true;
+      try {
+        await apiJson('/api/system/launchd', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled })
+        });
+        await refreshAll(false);
+        showToast(enabled
+          ? '已开启 macOS 登录开机自启 (LaunchAgent)'
+          : '已关闭 macOS 登录开机自启（当前运行集群保持在线）');
+      } catch (err) {
+        if (ldCheck) ldCheck.checked = !enabled;
+        showToast('切换开机自启失败: ' + err.message, true);
+      } finally {
+        if (ldCheck) ldCheck.disabled = false;
       }
     }
 

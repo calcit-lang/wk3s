@@ -1049,15 +1049,58 @@ fn diff_single_resource_live_vs_file(
 // Semantic Comparison: Services Manifest vs Upstream Repo Origin (Check #3a)
 // ============================================================================
 
+fn normalize_same_ns_service_ref(service: &str, own_namespace: &str) -> String {
+    if let Some((ns, svc)) = service.split_once('/') {
+        if ns == own_namespace {
+            return svc.to_string();
+        }
+    }
+    service.to_string()
+}
+
+fn normalize_upstreams_for_ns(
+    upstreams: &[crate::model::UpstreamSpec],
+    own_namespace: &str,
+) -> Vec<(String, String)> {
+    upstreams
+        .iter()
+        .map(|u| {
+            (
+                u.name.clone(),
+                normalize_same_ns_service_ref(&u.service, own_namespace),
+            )
+        })
+        .collect()
+}
+
 fn diff_upstream_contract(
     local_res: &[ManifestResource],
     upstream_res: &[ManifestResource],
 ) -> Vec<String> {
-    let local_idx = index_resources(local_res);
-    let upstream_idx = index_resources(upstream_res);
+    let local_non_ns: Vec<&ManifestResource> = local_res
+        .iter()
+        .filter(|r| !matches!(r, ManifestResource::Namespace(_)))
+        .collect();
+    let upstream_non_ns: Vec<&ManifestResource> = upstream_res
+        .iter()
+        .filter(|r| !matches!(r, ManifestResource::Namespace(_)))
+        .collect();
+
+    let mut local_idx = BTreeMap::new();
+    for r in local_non_ns {
+        local_idx.insert((r.kind_name().to_string(), r.name().to_string()), r);
+    }
+    let mut upstream_idx = BTreeMap::new();
+    for r in upstream_non_ns {
+        upstream_idx.insert((r.kind_name().to_string(), r.name().to_string()), r);
+    }
+
     let mut diffs = Vec::new();
 
     for (key, up_r) in &upstream_idx {
+        if matches!(*up_r, ManifestResource::Namespace(_)) {
+            continue;
+        }
         let Some(loc_r) = local_idx.get(key) else {
             diffs.push(format!("上游项目新增了资源 {}/{}", key.0, key.1));
             continue;
@@ -1098,7 +1141,15 @@ fn diff_upstream_contract(
                         name, up.spec.build_command
                     ));
                 }
-                if loc.spec.upstreams != up.spec.upstreams {
+                let loc_upstreams = normalize_upstreams_for_ns(
+                    &loc.spec.upstreams,
+                    loc.metadata.effective_namespace(),
+                );
+                let up_upstreams = normalize_upstreams_for_ns(
+                    &up.spec.upstreams,
+                    up.metadata.effective_namespace(),
+                );
+                if loc_upstreams != up_upstreams {
                     diffs.push(format!(
                         "上游 Deployment/{} upstreams 依赖服务列表已更新",
                         name
@@ -1139,7 +1190,15 @@ fn diff_upstream_contract(
                 if let (Ok(lt), Ok(ut)) =
                     (loc.spec.effective_trigger(), up.spec.effective_trigger())
                 {
-                    if lt.service != ut.service || lt.method != ut.method || lt.path != ut.path {
+                    let loc_svc = normalize_same_ns_service_ref(
+                        &lt.service,
+                        loc.metadata.effective_namespace(),
+                    );
+                    let up_svc = normalize_same_ns_service_ref(
+                        &ut.service,
+                        up.metadata.effective_namespace(),
+                    );
+                    if loc_svc != up_svc || lt.method != ut.method || lt.path != ut.path {
                         diffs.push(format!(
                             "上游 CronJob/{} 触发目标变更为 {} {} ({})",
                             name, ut.method, ut.path, ut.service
@@ -1897,5 +1956,276 @@ stringData:
             merged.get("PUBLIC_PLACEHOLDER").map(String::as_str),
             Some("keep-inline")
         );
+    }
+
+    #[test]
+    fn upstream_contract_diff_ignores_local_namespace_override_and_detects_added_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let upstream_dir = tmp.path().join("repo/k8s");
+        let local_dir = tmp.path().join("services/manifests");
+        fs::create_dir_all(&upstream_dir).unwrap();
+        fs::create_dir_all(&local_dir).unwrap();
+
+        let wasm_path = tmp.path().join("repo/build/app.wasm");
+        let mig_dir = tmp.path().join("repo/db/migrations");
+        fs::create_dir_all(wasm_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(&mig_dir).unwrap();
+        fs::write(&wasm_path, b"\0asm").unwrap();
+
+        let upstream_yaml = r#"
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo-catalog
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: catalog-config
+  namespace: demo-catalog
+data:
+  APP_ENV: local
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: catalog-secrets
+  namespace: demo-catalog
+stringData:
+  UNIONID_AUTH_TOKEN: dev-placeholder
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: catalog-db
+  namespace: demo-catalog
+spec:
+  runtime: unionid
+  unionid:
+    dbPath: ../data/catalog.redb
+    migrationsDir: ../db/migrations
+    authTokenEnv: UNIONID_AUTH_TOKEN
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: catalog-db
+  namespace: demo-catalog
+spec:
+  workload: catalog-db
+  port: 7879
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: catalog-web
+  namespace: demo-catalog
+spec:
+  runtime: spin
+  replicas: 1
+  wasm: ../build/app.wasm
+  env:
+    - name: LOG_FORMAT
+      value: json
+  upstreams:
+    - name: unionid
+      service: demo-catalog/catalog-db
+  readinessProbe:
+    httpGet:
+      path: /health
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: catalog-web
+  namespace: demo-catalog
+spec:
+  workload: catalog-web
+  port: 80
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: catalog-ingress
+  namespace: demo-catalog
+spec:
+  rules:
+    - host: demo-catalog.wasi.localhost
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: catalog-web
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: catalog-sync
+  namespace: demo-catalog
+spec:
+  schedule: "@every 10m"
+  httpTrigger:
+    service: demo-catalog/catalog-web
+    method: POST
+    path: /_internal/cron/sync
+"#;
+        let upstream_file = upstream_dir.join("local-cluster.yaml");
+        fs::write(&upstream_file, upstream_yaml).unwrap();
+
+        // Local private manifest overrides namespace to 'my-local-catalog', overrides dbPath,
+        // replicas, and customizes Ingress host while pointing origin-manifest at upstream.
+        let local_yaml = format!(
+            r#"
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: my-local-catalog
+  annotations:
+    wk3s.calcit.org/origin-manifest: "{origin}"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: catalog-config
+  namespace: my-local-catalog
+data:
+  APP_ENV: local
+  LOCAL_EXTRA_OPT: "true"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: catalog-secrets
+  namespace: my-local-catalog
+stringData:
+  UNIONID_AUTH_TOKEN: private-local-token-xyz
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: catalog-db
+  namespace: my-local-catalog
+spec:
+  runtime: unionid
+  replicas: 0
+  unionid:
+    dbPath: "{custom_db}"
+    migrationsDir: "{mig}"
+    authTokenEnv: UNIONID_AUTH_TOKEN
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: catalog-db
+  namespace: my-local-catalog
+spec:
+  workload: catalog-db
+  port: 7879
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: catalog-web
+  namespace: my-local-catalog
+spec:
+  runtime: spin
+  replicas: 0
+  wasm: "{wasm}"
+  env:
+    - name: LOG_FORMAT
+      value: pretty
+  upstreams:
+    - name: unionid
+      service: catalog-db
+  readinessProbe:
+    httpGet:
+      path: /health
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: catalog-web
+  namespace: my-local-catalog
+spec:
+  workload: catalog-web
+  port: 80
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: catalog-ingress
+  namespace: my-local-catalog
+spec:
+  rules:
+    - host: catalog.wasi.localhost
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: catalog-web
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: catalog-sync
+  namespace: my-local-catalog
+spec:
+  schedule: "@every 30m"
+  suspend: true
+  httpTrigger:
+    service: catalog-web
+    method: POST
+    path: /_internal/cron/sync
+"#,
+            origin = upstream_file.display(),
+            custom_db = tmp.path().join("services/data/catalog.redb").display(),
+            mig = mig_dir.display(),
+            wasm = wasm_path.display(),
+        );
+        let local_file = local_dir.join("10-my-local-catalog.yaml");
+        fs::write(&local_file, local_yaml).unwrap();
+
+        let local_res = load_manifest_file(&local_file).unwrap();
+        let upstream_res = load_manifest_file(&upstream_file).unwrap();
+
+        // 1. Local namespace override must produce ZERO false upstream drift!
+        let initial_diffs = diff_upstream_contract(&local_res, &upstream_res);
+        assert!(
+            initial_diffs.is_empty(),
+            "expected zero upstream drift on namespace override, got {:?}",
+            initial_diffs
+        );
+
+        // 2. When upstream adds a new ConfigMap key AND a new Deployment env var, both are caught
+        //    without falsely reporting `namespace/demo-catalog`!
+        let evolved_upstream_yaml = upstream_yaml
+            .replace(
+                "  APP_ENV: local\n",
+                "  APP_ENV: local\n  NEW_CACHE_TTL_SECS: \"120\"\n",
+            )
+            .replace(
+                "    - name: LOG_FORMAT\n      value: json\n",
+                "    - name: LOG_FORMAT\n      value: json\n    - name: FEATURE_AUDIT_LOG\n      value: \"1\"\n",
+            );
+        fs::write(&upstream_file, evolved_upstream_yaml).unwrap();
+        let evolved_upstream_res = load_manifest_file(&upstream_file).unwrap();
+
+        let evolved_diffs = diff_upstream_contract(&local_res, &evolved_upstream_res);
+        assert_eq!(evolved_diffs.len(), 2, "got {:?}", evolved_diffs);
+        assert!(
+            !evolved_diffs.iter().any(|d| d.contains("namespace/")),
+            "must never report Namespace resource drift: {:?}",
+            evolved_diffs
+        );
+        assert!(evolved_diffs
+            .iter()
+            .any(|d| d.contains("ConfigMap/catalog-config") && d.contains("NEW_CACHE_TTL_SECS")));
+        assert!(evolved_diffs
+            .iter()
+            .any(|d| d.contains("Deployment/catalog-web") && d.contains("FEATURE_AUDIT_LOG")));
     }
 }
