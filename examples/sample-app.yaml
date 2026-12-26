@@ -1,0 +1,53 @@
+# Generic sample WASI HTTP 0.2 Deployment + Service + Ingress template.
+# Keep your actual concrete local service manifests in ~/services/manifests/*.yaml (local-only, out of git).
+#
+# Usage:
+#   wk3s apply -f examples/sample-app.yaml
+#   curl -fsS http://demo.wasi.localhost:8080/health
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-app
+  namespace: demo
+  labels:
+    app: demo-app
+spec:
+  runtime: spin
+  replicas: 0
+  wasm: ./build/app.wasm
+  readinessProbe:
+    httpGet:
+      path: /health
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: demo-app
+  namespace: demo
+spec:
+  workload: demo-app
+  port: 80
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: demo-ingress
+  namespace: demo
+spec:
+  ingressClassName: caddy
+  rules:
+    - host: demo.wasi.localhost
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: demo-app
+                port:
+                  number: 80

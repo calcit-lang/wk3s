@@ -1,0 +1,32 @@
+[package]
+name = "wk3s"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight macOS-native Kubernetes/k3s-inspired declarative WASI cluster & Caddy Ingress controller"
+license = "MIT"
+repository = "https://github.com/calcit-lang/wk3s"
+
+[dependencies]
+anyhow = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+hex = "0.4"
+libc = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+sha2 = "0.10"
+tokio = { version = "1.40", features = [
+  "fs",
+  "io-util",
+  "macros",
+  "net",
+  "process",
+  "rt-multi-thread",
+  "signal",
+  "sync",
+  "time",
+] }
+
+[dev-dependencies]
+tempfile = "3.12"

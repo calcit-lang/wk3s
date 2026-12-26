@@ -1,0 +1,1666 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>wk3s 本地服务控制台</title>
+  <style>
+    :root {
+      --gray-sidebar: #f2f3f5;
+      --gray-canvas: #f7f8fa;
+      --gray-inspector: #f3f4f6;
+      --card-bg: #ffffff;
+      --card-subtle: #f9fafb;
+      --border: #e5e7eb;
+      --border-strong: #d1d5db;
+      --text: #111827;
+      --text-secondary: #4b5563;
+      --muted: #6b7280;
+      --muted-light: #9ca3af;
+      --primary: #18181b;
+      --primary-hover: #27272a;
+      --accent: #2563eb;
+      --accent-soft: #eff6ff;
+      --accent-border: #bfdbfe;
+      --green: #10b981;
+      --green-bg: #ecfdf5;
+      --green-border: #a7f3d0;
+      --green-text: #065f46;
+      --amber: #f59e0b;
+      --amber-bg: #fffbeb;
+      --amber-border: #fde68a;
+      --amber-text: #92400e;
+      --red: #ef4444;
+      --red-bg: #fef2f2;
+      --red-border: #fecaca;
+      --red-text: #991b1b;
+      --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04);
+      --shadow-card-hover: 0 4px 12px rgba(15, 23, 42, 0.06);
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      height: 100%;
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", "Hiragino Sans GB", "Segoe UI", sans-serif;
+      background: var(--gray-canvas);
+      color: var(--text);
+      font-size: 13.5px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+    code, pre {
+      font-family: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    /* Three-Column App Shell */
+    .app-shell {
+      display: grid;
+      grid-template-columns: 236px minmax(0, 1fr) 400px;
+      height: 100vh;
+      overflow: hidden;
+    }
+    @media (max-width: 1120px) {
+      .app-shell {
+        grid-template-columns: 210px minmax(0, 1fr) 340px;
+      }
+    }
+    @media (max-width: 880px) {
+      .app-shell {
+        display: flex;
+        flex-direction: column;
+        height: auto;
+        overflow: visible;
+      }
+    }
+
+    /* Column 1: Left Gray Sidebar */
+    .sidebar {
+      background: var(--gray-sidebar);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      padding: 16px 12px;
+      overflow-y: auto;
+      gap: 18px;
+    }
+    .brand-box {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 4px 6px;
+    }
+    .brand-mark {
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+      background: var(--primary);
+      color: #fff;
+      font-weight: 700;
+      font-size: 12px;
+      letter-spacing: -0.3px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .brand-title {
+      font-size: 14.5px;
+      font-weight: 700;
+      color: var(--text);
+      line-height: 1.25;
+    }
+    .brand-sub {
+      font-size: 11.5px;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      margin-top: 2px;
+    }
+
+    .nav-group {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .nav-group-label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+      padding: 0 10px 4px;
+      letter-spacing: 0.2px;
+    }
+    .nav-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      width: 100%;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-secondary);
+      padding: 7px 10px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      text-align: left;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+    .nav-item:hover {
+      background: rgba(17, 24, 39, 0.05);
+      color: var(--text);
+    }
+    .nav-item.active {
+      background: var(--card-bg);
+      color: var(--text);
+      font-weight: 600;
+      border-color: var(--border);
+      box-shadow: var(--shadow-card);
+    }
+    .nav-count {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+      background: rgba(17, 24, 39, 0.06);
+      padding: 1px 7px;
+      border-radius: 999px;
+    }
+    .nav-item.active .nav-count {
+      background: #f3f4f6;
+      color: var(--text);
+    }
+    .nav-count.warn {
+      background: var(--amber-bg);
+      color: var(--amber-text);
+      border: 1px solid var(--amber-border);
+    }
+
+    .sidebar-footer {
+      margin-top: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+    }
+    .sync-switch-card {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 9px 11px;
+      box-shadow: var(--shadow-card);
+    }
+    .sync-switch-label {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text);
+      cursor: pointer;
+      user-select: none;
+    }
+    .sync-switch-label input {
+      accent-color: var(--primary);
+      width: 14px;
+      height: 14px;
+      margin: 0;
+      cursor: pointer;
+    }
+    .sync-switch-hint {
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 3px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .sidebar-actions {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+    }
+
+    /* Column 2: Center Main Workspace */
+    .main-pane {
+      background: var(--gray-canvas);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .main-header {
+      padding: 16px 24px 12px;
+      border-bottom: 1px solid var(--border);
+      background: var(--gray-canvas);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .main-title-group {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+    }
+    .main-title {
+      margin: 0;
+      font-size: 17px;
+      font-weight: 700;
+      letter-spacing: -0.2px;
+    }
+    .main-subtitle {
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+    .main-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .segmented {
+      display: inline-flex;
+      background: #eceef1;
+      padding: 2px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+    }
+    .seg-btn {
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      padding: 4px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .seg-btn.active {
+      background: var(--card-bg);
+      color: var(--text);
+      font-weight: 600;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+    }
+    .search-input {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 5px 10px;
+      font-size: 12.5px;
+      color: var(--text);
+      width: 175px;
+      outline: none;
+    }
+    .search-input:focus {
+      border-color: var(--accent);
+    }
+
+    .main-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 16px 24px 32px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    /* White Summary & Sync Strip */
+    .sync-strip {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 11px 14px;
+      box-shadow: var(--shadow-card);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .sync-strip.warn {
+      background: var(--amber-bg);
+      border-color: var(--amber-border);
+      align-items: flex-start;
+    }
+    .sync-strip-title {
+      font-size: 13px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .sync-strip.ok .sync-strip-title { color: var(--text); }
+    .sync-strip.warn .sync-strip-title { color: var(--amber-text); }
+    .sync-strip-list {
+      margin: 6px 0 0;
+      padding-left: 18px;
+      font-size: 12px;
+      color: var(--amber-text);
+    }
+    .sync-strip-list li { margin-bottom: 3px; }
+
+    /* Crisp White Service Cards */
+    .service-list {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .s-card {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 13px 16px;
+      box-shadow: var(--shadow-card);
+      cursor: pointer;
+      transition: border-color 0.14s ease, box-shadow 0.14s ease;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .s-card:hover {
+      border-color: var(--border-strong);
+      box-shadow: var(--shadow-card-hover);
+    }
+    .s-card.selected {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px var(--accent), var(--shadow-card-hover);
+    }
+    .s-card.stopped {
+      background: #fcfcfd;
+    }
+    .s-row-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .s-identity {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      flex-wrap: wrap;
+    }
+    .s-name {
+      font-size: 14.5px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .s-card.stopped .s-name {
+      color: var(--text-secondary);
+    }
+    .s-row-bottom {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .domain-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      color: var(--accent);
+      font-weight: 500;
+      font-size: 12px;
+    }
+    .domain-chip.stopped-domain {
+      background: #f3f4f6;
+      border-color: var(--border);
+      color: var(--muted);
+    }
+
+    /* Badges & Dots */
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      display: inline-block;
+      flex-shrink: 0;
+    }
+    .dot-green { background: var(--green); }
+    .dot-gray { background: #d1d5db; }
+    .dot-amber { background: var(--amber); }
+
+    .tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 1px 7px;
+      border-radius: 6px;
+      font-size: 11.5px;
+      font-weight: 500;
+      background: #f3f4f6;
+      color: var(--text-secondary);
+      border: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    .tag-running {
+      background: var(--green-bg);
+      border-color: var(--green-border);
+      color: var(--green-text);
+    }
+    .tag-stopped {
+      background: #f3f4f6;
+      border-color: var(--border);
+      color: var(--muted);
+    }
+    .tag-warn {
+      background: var(--amber-bg);
+      border-color: var(--amber-border);
+      color: var(--amber-text);
+    }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      padding: 6px 11px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--card-bg);
+      color: var(--text);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.12s ease, border-color 0.12s ease;
+      white-space: nowrap;
+    }
+    .btn:hover:not(:disabled) {
+      background: #f9fafb;
+      border-color: var(--border-strong);
+    }
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    .btn-xs {
+      padding: 4px 9px;
+      font-size: 11.5px;
+      border-radius: 6px;
+    }
+    .btn-primary {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #fff;
+    }
+    .btn-primary:hover:not(:disabled) {
+      background: var(--primary-hover);
+      border-color: var(--primary-hover);
+    }
+    .btn-amber {
+      background: #f59e0b;
+      border-color: #d97706;
+      color: #fff;
+    }
+    .btn-amber:hover:not(:disabled) {
+      background: #d97706;
+    }
+    .btn-danger-outline {
+      color: var(--red-text);
+      border-color: var(--red-border);
+      background: var(--card-bg);
+    }
+    .btn-danger-outline:hover:not(:disabled) {
+      background: var(--red-bg);
+    }
+    .btn-green-outline {
+      color: var(--green-text);
+      border-color: var(--green-border);
+      background: var(--green-bg);
+    }
+    .btn-green-outline:hover:not(:disabled) {
+      background: #d1fae5;
+    }
+
+    /* White Card Generic (Tables / Panels in Center) */
+    .white-card {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      box-shadow: var(--shadow-card);
+      overflow: hidden;
+    }
+    .white-card-header {
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      font-weight: 600;
+      font-size: 13.5px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    table.clean-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+    }
+    table.clean-table th,
+    table.clean-table td {
+      text-align: left;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    table.clean-table th {
+      background: var(--card-subtle);
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 11.5px;
+    }
+    table.clean-table tr:last-child td {
+      border-bottom: none;
+    }
+
+    /* Column 3: Right Gray Inspector Panel with White Cards */
+    .inspector {
+      background: var(--gray-inspector);
+      border-left: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .inspector-header {
+      padding: 16px 16px 12px;
+      border-bottom: 1px solid var(--border);
+      background: var(--gray-inspector);
+    }
+    .inspector-title-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .inspector-title {
+      font-size: 15px;
+      font-weight: 700;
+      margin: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .inspector-sub {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 3px;
+    }
+    .inspector-tabs {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 3px;
+      background: #e5e7eb;
+      padding: 2px;
+      border-radius: 8px;
+      margin-top: 12px;
+    }
+    .insp-tab {
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      padding: 5px 8px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .insp-tab.active {
+      background: var(--card-bg);
+      color: var(--text);
+      font-weight: 600;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+    }
+
+    .inspector-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px 16px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .insp-card {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 13px 14px;
+      box-shadow: var(--shadow-card);
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .insp-card-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .kv-list {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      font-size: 12px;
+    }
+    .kv-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      align-items: baseline;
+    }
+    .kv-key {
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+    .kv-val {
+      color: var(--text);
+      text-align: right;
+      word-break: break-all;
+      font-family: "SF Mono", ui-monospace, Menlo, monospace;
+      font-size: 11.5px;
+    }
+    .inline-input-row {
+      display: flex;
+      gap: 6px;
+    }
+    .text-input {
+      flex: 1;
+      min-width: 0;
+      padding: 6px 9px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--card-subtle);
+      color: var(--text);
+      font-size: 12px;
+      outline: none;
+    }
+    .text-input:focus {
+      background: var(--card-bg);
+      border-color: var(--accent);
+    }
+
+    pre.mono-box {
+      margin: 0;
+      padding: 11px 12px;
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      color: #1e293b;
+      font-size: 11.5px;
+      line-height: 1.55;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+      max-height: 62vh;
+      overflow-y: auto;
+    }
+
+    /* Diff Modal (only when inspecting full side-by-side YAML drift) */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.35);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      z-index: 100;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      width: 100%;
+      max-width: 900px;
+      max-height: 84vh;
+      display: flex;
+      flex-direction: column;
+      box-shadow: 0 20px 50px rgba(15, 23, 42, 0.16);
+    }
+    .modal-header {
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .modal-header h3 { margin: 0; font-size: 14.5px; }
+    .modal-body { padding: 16px 18px; overflow-y: auto; flex: 1; }
+    .modal-footer {
+      padding: 11px 18px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      background: var(--card-subtle);
+      border-radius: 0 0 12px 12px;
+    }
+
+    .toast {
+      position: fixed;
+      bottom: 18px;
+      right: 18px;
+      padding: 9px 14px;
+      border-radius: 8px;
+      background: var(--primary);
+      color: #fff;
+      font-size: 12.5px;
+      box-shadow: 0 8px 24px rgba(15, 23, 42, 0.18);
+      z-index: 200;
+      display: none;
+    }
+    .toast.error { background: #dc2626; }
+    .toast.show { display: block; }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- COLUMN 1: Left Gray Navigation & Namespace Sidebar -->
+    <aside class="sidebar">
+      <div class="brand-box">
+        <div class="brand-mark">wk3s</div>
+        <div>
+          <div class="brand-title">本地服务控制台</div>
+          <div class="brand-sub" id="sidebarGatewaySub">
+            <span class="dot dot-gray"></span>
+            <span>连接中...</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="nav-group">
+        <div class="nav-group-label">管理视图</div>
+        <button class="nav-item active" data-view="services" onclick="setView('services')">
+          <span>服务与域名</span>
+          <span class="nav-count" id="navServicesCount">0</span>
+        </button>
+        <button class="nav-item" data-view="cronjobs" onclick="setView('cronjobs')">
+          <span>定时任务</span>
+          <span class="nav-count" id="navCronCount">0</span>
+        </button>
+        <button class="nav-item" data-view="sync" onclick="setView('sync')">
+          <span>配置同步与发现</span>
+          <span class="nav-count" id="navSyncCount">✓</span>
+        </button>
+        <button class="nav-item" data-view="syslogs" onclick="setView('syslogs')">
+          <span>网关与系统日志</span>
+          <span class="nav-count">Log</span>
+        </button>
+      </div>
+
+      <div class="nav-group">
+        <div class="nav-group-label">命名空间 (Namespaces)</div>
+        <div id="namespaceNavList"></div>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="sync-switch-card" id="syncSwitchCard" title="开启后，在网页启停服务、修改域名或切换定时任务会直接同步写回本地 manifests 目录">
+          <label class="sync-switch-label">
+            <input type="checkbox" id="autoSyncCheckbox" checked />
+            <span>操作自动写回配置文件</span>
+          </label>
+          <div class="sync-switch-hint" id="servicesDirHint">~/services/manifests</div>
+        </div>
+        <div class="sidebar-actions">
+          <button class="btn btn-xs" onclick="reloadFromServices()">从文件重载</button>
+          <button class="btn btn-xs" onclick="refreshAll(true)">↻ 刷新</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- COLUMN 2: Center Main Workspace (Gray Canvas + White Cards) -->
+    <main class="main-pane">
+      <header class="main-header">
+        <div class="main-title-group">
+          <h1 class="main-title" id="mainViewTitle">服务与域名</h1>
+          <span class="main-subtitle" id="mainViewSubtitle">正在加载...</span>
+        </div>
+        <div class="main-controls" id="mainViewControls">
+          <div class="segmented">
+            <button class="seg-btn active" data-filter="all" onclick="setFilter('all')">全部</button>
+            <button class="seg-btn" data-filter="running" onclick="setFilter('running')">运行中</button>
+            <button class="seg-btn" data-filter="stopped" onclick="setFilter('stopped')">已停止</button>
+          </div>
+          <input type="search" class="search-input" id="searchInput" placeholder="搜索服务名或域名..." oninput="onSearchInput()" />
+        </div>
+      </header>
+
+      <div class="main-scroll">
+        <!-- Minimalist Sync / Drift Notification Strip -->
+        <div id="syncStrip" class="sync-strip ok"></div>
+
+        <!-- View Content Container -->
+        <div id="centerContent"></div>
+      </div>
+    </main>
+
+    <!-- COLUMN 3: Right Context Inspector (Gray Panel + White Cards) -->
+    <aside class="inspector">
+      <div class="inspector-header">
+        <div class="inspector-title-row">
+          <h2 class="inspector-title" id="inspTitle">未选择服务</h2>
+          <span class="tag" id="inspStatusTag">-</span>
+        </div>
+        <div class="inspector-sub" id="inspSubtitle">点击中间列表卡片查看详情、日志与 YAML</div>
+        <div class="inspector-tabs">
+          <button class="insp-tab active" data-tab="overview" onclick="setInspectorTab('overview')">概览与操作</button>
+          <button class="insp-tab" data-tab="logs" onclick="setInspectorTab('logs')">实时日志</button>
+          <button class="insp-tab" data-tab="yaml" onclick="setInspectorTab('yaml')">YAML 清单</button>
+        </div>
+      </div>
+      <div class="inspector-body" id="inspectorBody"></div>
+    </aside>
+  </div>
+
+  <!-- Side-by-Side Drift Diff Modal -->
+  <div class="modal-backdrop" id="diffModal">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>配置漂移对比 (运行态 vs services/manifests 磁盘文件)</h3>
+        <button class="btn btn-xs" onclick="closeDiffModal()">✕ 关闭</button>
+      </div>
+      <div class="modal-body" id="diffModalBody"></div>
+      <div class="modal-footer">
+        <button class="btn btn-xs btn-amber" onclick="writebackAll(); closeDiffModal()">一键同步写回 services 目录</button>
+        <button class="btn btn-xs btn-primary" onclick="closeDiffModal()">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    let latestState = null;
+    let latestSync = null;
+    let currentView = 'services'; // 'services' | 'cronjobs' | 'sync' | 'syslogs'
+    let currentNs = 'all';
+    let currentFilter = 'all';    // 'all' | 'running' | 'stopped'
+    let searchQuery = '';
+    let selectedWorkloadKey = null; // `${namespace}/${kind}/${name}`
+    let inspectorTab = 'overview';  // 'overview' | 'logs' | 'yaml'
+    let sysLogTarget = 'caddy';     // 'caddy' | 'daemon'
+    let cachedLogsKey = '';
+    let cachedLogsText = '';
+    let cachedYamlNs = '';
+    let cachedYamlData = null;
+
+    const autoSyncEl = document.getElementById('autoSyncCheckbox');
+    const savedAutoSync = localStorage.getItem('wk3s_auto_sync');
+    if (savedAutoSync !== null) {
+      autoSyncEl.checked = savedAutoSync === 'true';
+    }
+    autoSyncEl.addEventListener('change', () => {
+      localStorage.setItem('wk3s_auto_sync', autoSyncEl.checked ? 'true' : 'false');
+      showToast(autoSyncEl.checked
+        ? '已开启自动写回：变更将同步更新 services/manifests'
+        : '已关闭自动写回：变更仅作用于运行态并触发漂移提醒');
+    });
+
+    function isAutoSync() {
+      return autoSyncEl.checked;
+    }
+
+    function showToast(msg, isError) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.className = isError ? 'toast error show' : 'toast show';
+      clearTimeout(window.__toastTimer);
+      window.__toastTimer = setTimeout(() => el.classList.remove('show'), 3400);
+    }
+
+    function esc(s) {
+      return String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function workloadKey(w) {
+      return `${w.namespace}/${w.kind}/${w.name}`;
+    }
+
+    async function apiJson(url, opts) {
+      const res = await fetch(url, opts);
+      const data = await res.json();
+      if (!res.ok || data.ok === false) {
+        throw new Error(data.error || ('HTTP ' + res.status));
+      }
+      return data;
+    }
+
+    async function refreshAll(manual) {
+      try {
+        const [st, sync] = await Promise.all([
+          fetch('/api/state').then(r => r.json()),
+          fetch('/api/sync-status').then(r => r.json())
+        ]);
+        latestState = st;
+        latestSync = sync;
+
+        if (!selectedWorkloadKey && st.workloads && st.workloads.length > 0) {
+          const preferred = st.workloads.find(w => w.domains && w.domains.length > 0) || st.workloads[0];
+          selectedWorkloadKey = workloadKey(preferred);
+        } else if (selectedWorkloadKey && st.workloads && !st.workloads.some(w => workloadKey(w) === selectedWorkloadKey)) {
+          selectedWorkloadKey = st.workloads[0] ? workloadKey(st.workloads[0]) : null;
+        }
+
+        renderSidebar(st, sync);
+        renderSyncStrip(sync);
+        renderCenter(st, sync);
+        await renderInspector(st, sync, manual);
+        if (manual) showToast('状态已刷新');
+      } catch (err) {
+        showToast('刷新失败: ' + err.message, true);
+      }
+    }
+
+    function setView(v) {
+      currentView = v;
+      document.querySelectorAll('.sidebar .nav-item[data-view]').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.view === v);
+      });
+      document.getElementById('mainViewControls').style.display = v === 'services' ? 'flex' : 'none';
+      if (latestState && latestSync) {
+        renderCenter(latestState, latestSync);
+      }
+    }
+
+    function setNamespace(ns) {
+      currentNs = ns;
+      if (currentView !== 'services' && currentView !== 'cronjobs') {
+        setView('services');
+      }
+      if (latestState && latestSync) {
+        renderSidebar(latestState, latestSync);
+        renderCenter(latestState, latestSync);
+      }
+    }
+
+    function setFilter(f) {
+      currentFilter = f;
+      document.querySelectorAll('.seg-btn[data-filter]').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.filter === f);
+      });
+      if (latestState && latestSync) renderCenter(latestState, latestSync);
+    }
+
+    function onSearchInput() {
+      searchQuery = document.getElementById('searchInput').value.trim().toLowerCase();
+      if (latestState && latestSync) renderCenter(latestState, latestSync);
+    }
+
+    async function selectWorkload(key, switchTab) {
+      const changed = selectedWorkloadKey !== key;
+      selectedWorkloadKey = key;
+      if (switchTab) {
+        inspectorTab = switchTab;
+        document.querySelectorAll('.insp-tab').forEach(b => b.classList.toggle('active', b.dataset.tab === inspectorTab));
+      }
+      if (changed) {
+        cachedLogsKey = '';
+        cachedYamlNs = '';
+      }
+      if (latestState && latestSync) {
+        renderCenter(latestState, latestSync);
+        await renderInspector(latestState, latestSync, true);
+      }
+    }
+
+    async function setInspectorTab(tab) {
+      inspectorTab = tab;
+      document.querySelectorAll('.insp-tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+      if (latestState && latestSync) {
+        await renderInspector(latestState, latestSync, true);
+      }
+    }
+
+    function renderSidebar(st, sync) {
+      const caddyOk = Boolean(st.caddy_pid);
+      document.getElementById('sidebarGatewaySub').innerHTML = `
+        <span class="dot ${caddyOk ? 'dot-green' : 'dot-amber'}"></span>
+        <span>${caddyOk ? `Caddy :${st.gateway_port} · ${esc(st.uptime)}` : '网关未启动'}</span>
+      `;
+      document.getElementById('servicesDirHint').textContent = sync.manifests_dir;
+      const syncCard = document.getElementById('syncSwitchCard');
+      if (syncCard && sync.manifests_dir) {
+        syncCard.title = `开启后，在网页启停服务、修改域名或切换定时任务会直接同步写回 ${sync.manifests_dir}`;
+      }
+
+      const runningCount = st.workloads.filter(w => w.replicas > 0 && w.status === 'Running').length;
+      document.getElementById('navServicesCount').textContent = `${runningCount}/${st.workloads.length}`;
+      document.getElementById('navCronCount').textContent = String((st.cron_jobs || []).length);
+
+      const pendingIssues = (sync.unmapped_namespaces?.length || 0)
+        + (sync.drifted_manifests?.length || 0)
+        + (sync.upstream_updates?.length || 0);
+      const syncBadge = document.getElementById('navSyncCount');
+      if (pendingIssues === 0) {
+        syncBadge.textContent = '✓';
+        syncBadge.className = 'nav-count';
+      } else {
+        syncBadge.textContent = String(pendingIssues);
+        syncBadge.className = 'nav-count warn';
+      }
+
+      // Namespace counts
+      const nsMap = new Map();
+      for (const w of st.workloads) {
+        const cur = nsMap.get(w.namespace) || { total: 0, running: 0 };
+        cur.total += 1;
+        if (w.replicas > 0 && w.status === 'Running') cur.running += 1;
+        nsMap.set(w.namespace, cur);
+      }
+      const namespaces = Array.from(nsMap.keys()).sort();
+      let nsHtml = `
+        <button class="nav-item ${currentNs === 'all' ? 'active' : ''}" onclick="setNamespace('all')">
+          <span>全部命名空间</span>
+          <span class="nav-count">${runningCount}/${st.workloads.length}</span>
+        </button>
+      `;
+      for (const ns of namespaces) {
+        const info = nsMap.get(ns);
+        nsHtml += `
+          <button class="nav-item ${currentNs === ns ? 'active' : ''}" onclick="setNamespace('${esc(ns)}')">
+            <span style="display:flex;align-items:center;gap:7px">
+              <span class="dot ${info.running > 0 ? 'dot-green' : 'dot-gray'}"></span>
+              <span>${esc(ns)}</span>
+            </span>
+            <span class="nav-count">${info.running}/${info.total}</span>
+          </button>
+        `;
+      }
+      document.getElementById('namespaceNavList').innerHTML = nsHtml;
+    }
+
+    function renderSyncStrip(sync) {
+      const strip = document.getElementById('syncStrip');
+      if (sync.in_sync) {
+        strip.className = 'sync-strip ok';
+        strip.innerHTML = `
+          <div class="sync-strip-title">
+            <span class="dot dot-green"></span>
+            <span>声明式配置已同步 · <code>${esc(sync.manifests_dir)}</code>（共 ${sync.mapped_manifests.length} 份 YAML 清单）</span>
+          </div>
+          <div style="display:flex;gap:6px">
+            <button class="btn btn-xs" onclick="setView('sync')">同步详情</button>
+          </div>
+        `;
+        return;
+      }
+
+      const items = [];
+      for (const u of sync.unmapped_namespaces || []) {
+        items.push(`<li><strong>[未收纳服务]</strong> 命名空间 <code>${esc(u.namespace)}</code> (${esc(u.workloads.join(', '))}) 尚未保存到 services 目录</li>`);
+      }
+      for (const d of sync.drifted_manifests || []) {
+        items.push(`<li><strong>[运行态改动待写回]</strong> <code>manifests/${esc(d.filename)}</code> (${esc(d.namespace)}): ${esc(d.diff_items.join('；'))}</li>`);
+      }
+      for (const up of sync.upstream_updates || []) {
+        items.push(`<li><strong>[源仓库配置更新]</strong> <code>manifests/${esc(up.filename)}</code>: ${esc(up.diff_items.join('；'))}</li>`);
+      }
+
+      strip.className = 'sync-strip warn';
+      strip.innerHTML = `
+        <div>
+          <div class="sync-strip-title">
+            <span class="dot dot-amber"></span>
+            <span>检测到声明式配置待同步提醒（${esc(sync.services_dir)}）</span>
+          </div>
+          <ul class="sync-strip-list">${items.join('')}</ul>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button class="btn btn-xs" onclick="openDriftDiffModal()">对比差异</button>
+          <button class="btn btn-xs btn-amber" onclick="writebackAll()">一键同步写回 services</button>
+        </div>
+      `;
+    }
+
+    function renderCenter(st, sync) {
+      const titleEl = document.getElementById('mainViewTitle');
+      const subEl = document.getElementById('mainViewSubtitle');
+      const box = document.getElementById('centerContent');
+
+      if (currentView === 'services') {
+        const runningAll = st.workloads.filter(w => w.replicas > 0 && w.status === 'Running').length;
+        const domainTotal = st.workloads.reduce((acc, w) => acc + (w.domains ? w.domains.length : 0), 0);
+        titleEl.textContent = currentNs === 'all' ? '服务与域名' : `命名空间 · ${currentNs}`;
+        subEl.textContent = `运行中 ${runningAll}/${st.workloads.length} · 已绑定 ${domainTotal} 个业务域名`;
+        box.innerHTML = renderServicesCardsHtml(st, sync);
+      } else if (currentView === 'cronjobs') {
+        titleEl.textContent = '定时任务 (CronJobs)';
+        subEl.textContent = `共 ${(st.cron_jobs || []).length} 个声明式定时触发器`;
+        box.innerHTML = renderCronJobsViewHtml(st);
+      } else if (currentView === 'sync') {
+        titleEl.textContent = '配置同步与本机项目发现';
+        subEl.textContent = `目标目录: ${sync.services_dir}`;
+        box.innerHTML = renderSyncAndDiscoveryHtml(sync);
+      } else if (currentView === 'syslogs') {
+        titleEl.textContent = '网关与控制面日志';
+        subEl.textContent = `Caddy PID ${st.caddy_pid || '-'} · Daemon PID ${st.daemon_pid || '-'}`;
+        renderSysLogsView(box);
+      }
+    }
+
+    function renderServicesCardsHtml(st, sync) {
+      const driftedNs = new Set((sync.drifted_manifests || []).map(d => d.namespace));
+      const list = st.workloads.filter(w => {
+        if (currentNs !== 'all' && w.namespace !== currentNs) return false;
+        if (currentFilter === 'running' && w.replicas === 0) return false;
+        if (currentFilter === 'stopped' && w.replicas > 0) return false;
+        if (searchQuery) {
+          const doms = (w.domains || []).map(d => d.host).join(' ');
+          const hay = `${w.name} ${w.namespace} ${w.runtime} ${doms}`.toLowerCase();
+          if (!hay.includes(searchQuery)) return false;
+        }
+        return true;
+      });
+
+      if (!list.length) {
+        return `<div class="white-card" style="padding:28px;text-align:center;color:var(--muted)">当前筛选条件下没有服务。</div>`;
+      }
+
+      return `<div class="service-list">${list.map(w => {
+        const key = workloadKey(w);
+        const isSelected = key === selectedWorkloadKey;
+        const isStopped = w.replicas === 0;
+        const hasDrift = driftedNs.has(w.namespace);
+
+        const domainsHtml = (w.domains && w.domains.length)
+          ? w.domains.map(d => `<a class="domain-chip ${isStopped ? 'stopped-domain' : ''}" href="${esc(d.url)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">${esc(d.host)}:${st.gateway_port} ↗</a>`).join(' ')
+          : `<span style="color:var(--muted)">内部服务 · <code>${esc(w.endpoint)}</code></span>`;
+
+        const fileStatusHtml = !w.mapped_file
+          ? `<span class="tag tag-warn" onclick="event.stopPropagation(); writebackNamespace('${esc(w.namespace)}')" title="点击写入 services/manifests">⚠ 未落盘 · 点击导出</span>`
+          : (hasDrift
+              ? `<span class="tag tag-warn">● 待写回 (${esc(w.mapped_file)})</span>`
+              : `<span>${esc(w.mapped_file)}</span>`);
+
+        return `
+          <div class="s-card ${isSelected ? 'selected' : ''} ${isStopped ? 'stopped' : ''}" onclick="selectWorkload('${esc(key)}')">
+            <div class="s-row-top">
+              <div class="s-identity">
+                <span class="dot ${isStopped ? 'dot-gray' : 'dot-green'}"></span>
+                <span class="s-name">${esc(w.name)}</span>
+                <span class="tag">${esc(w.namespace)}</span>
+                <span class="tag">${esc(w.runtime)}</span>
+                <span class="tag ${isStopped ? 'tag-stopped' : 'tag-running'}">${isStopped ? '已停止 0/0' : '运行中 1/1'}</span>
+              </div>
+              <div style="display:flex;gap:6px;align-items:center" onclick="event.stopPropagation()">
+                ${isStopped
+                  ? `<button class="btn btn-xs btn-green-outline" onclick="scaleWorkload('${esc(w.namespace)}', '${esc(w.kind)}', '${esc(w.name)}', 1)">▶ 启动</button>`
+                  : `<button class="btn btn-xs btn-danger-outline" onclick="scaleWorkload('${esc(w.namespace)}', '${esc(w.kind)}', '${esc(w.name)}', 0)">■ 停止</button>`
+                }
+                <button class="btn btn-xs" onclick="restartWorkload('${esc(w.namespace)}', '${esc(w.kind)}', '${esc(w.name)}', false)" title="重启进程">↻</button>
+              </div>
+            </div>
+            <div class="s-row-bottom">
+              <div>${domainsHtml}</div>
+              <div>${fileStatusHtml}</div>
+            </div>
+          </div>
+        `;
+      }).join('')}</div>`;
+    }
+
+    function renderCronJobsViewHtml(st) {
+      const cjs = (st.cron_jobs || []).filter(c => currentNs === 'all' || c.namespace === currentNs);
+      if (!cjs.length) {
+        return `<div class="white-card" style="padding:24px;color:var(--muted)">当前没有已注册的 CronJob。</div>`;
+      }
+      return `
+        <div class="white-card">
+          <div class="white-card-header">
+            <span>已注册定时触发器</span>
+          </div>
+          <table class="clean-table">
+            <thead>
+              <tr>
+                <th>任务名称</th>
+                <th>周期</th>
+                <th>触发目标</th>
+                <th>状态</th>
+                <th>最近执行</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${cjs.map(c => `
+                <tr>
+                  <td><strong>${esc(c.name)}</strong> <span class="tag">${esc(c.namespace)}</span></td>
+                  <td><code>${esc(c.schedule)}</code></td>
+                  <td><code>${esc(c.method || 'POST')} ${esc(c.service || '')}${esc(c.path || '')}</code></td>
+                  <td>${c.suspend ? '<span class="tag tag-warn">已暂停</span>' : '<span class="tag tag-running">调度中</span>'}</td>
+                  <td><code>${esc(c.last_status || '-')}</code> <span style="color:var(--muted)">(共 ${c.run_count} 次)</span></td>
+                  <td style="display:flex;gap:6px">
+                    <button class="btn btn-xs btn-primary" onclick="triggerCron('${esc(c.namespace)}', '${esc(c.name)}')">立即触发</button>
+                    <button class="btn btn-xs" onclick="toggleCron('${esc(c.namespace)}', '${esc(c.name)}', ${!c.suspend})">${c.suspend ? '恢复' : '暂停'}</button>
+                  </td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      `;
+    }
+
+    function renderSyncAndDiscoveryHtml(sync) {
+      const mapped = sync.mapped_manifests || [];
+      const projects = sync.discovered_projects || [];
+      return `
+        <div class="white-card">
+          <div class="white-card-header">
+            <span>已纳管的声明式配置文件 (${esc(sync.manifests_dir)})</span>
+            <div style="display:flex;gap:6px">
+              <button class="btn btn-xs" onclick="writebackAll()">全量写回磁盘</button>
+              <button class="btn btn-xs btn-primary" onclick="reloadFromServices()">从磁盘全量加载</button>
+            </div>
+          </div>
+          <table class="clean-table">
+            <thead>
+              <tr>
+                <th>YAML 清单文件</th>
+                <th>命名空间</th>
+                <th>同步状态</th>
+                <th>关联源仓库配置</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${mapped.map(m => `
+                <tr>
+                  <td><code>manifests/${esc(m.filename)}</code></td>
+                  <td>${esc((m.namespaces || []).join(', '))}</td>
+                  <td>${m.in_sync !== false ? '<span class="tag tag-running">✓ 一致</span>' : '<span class="tag tag-warn">● 有漂移</span>'}</td>
+                  <td style="color:var(--muted);font-size:12px"><code>${esc(m.origin_manifest || '-')}</code></td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+
+        <div class="white-card" style="margin-top:4px">
+          <div class="white-card-header">
+            <span>本机代码仓库发现与收纳提示</span>
+          </div>
+          <table class="clean-table">
+            <thead>
+              <tr>
+                <th>项目</th>
+                <th>检测配置</th>
+                <th>路径</th>
+                <th>状态 / 操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${projects.length ? projects.map(p => `
+                <tr>
+                  <td><strong>${esc(p.name)}</strong></td>
+                  <td><code>${esc(p.detected_kind)}</code></td>
+                  <td><code>${esc(p.project_dir)}</code></td>
+                  <td>
+                    ${p.imported
+                      ? `<span class="tag tag-running">✓ 已收纳 (${esc(p.mapped_manifest)})</span>`
+                      : `<button class="btn btn-xs btn-amber" onclick="importProject('${esc(p.project_dir)}')">导入到 services 目录</button>`}
+                  </td>
+                </tr>
+              `).join('') : `<tr><td colspan="4" style="color:var(--muted)">未发现额外的未收纳 WASI 服务仓库。</td></tr>`}
+            </tbody>
+          </table>
+        </div>
+      `;
+    }
+
+    async function renderSysLogsView(box) {
+      box.innerHTML = `
+        <div class="white-card" style="padding:14px">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+            <div class="segmented">
+              <button class="seg-btn ${sysLogTarget === 'caddy' ? 'active' : ''}" onclick="switchSysLog('caddy')">Caddy Ingress 网关日志</button>
+              <button class="seg-btn ${sysLogTarget === 'daemon' ? 'active' : ''}" onclick="switchSysLog('daemon')">wk3s 控制面日志</button>
+            </div>
+            <button class="btn btn-xs" onclick="renderSysLogsView(document.getElementById('centerContent'))">↻ 刷新日志</button>
+          </div>
+          <pre class="mono-box" id="sysLogPre">正在读取日志...</pre>
+        </div>
+      `;
+      try {
+        const data = await apiJson(`/api/logs?target=${encodeURIComponent(sysLogTarget)}&namespace=default&tail=180`);
+        const pre = document.getElementById('sysLogPre');
+        if (pre) pre.textContent = data.logs || '(暂无日志输出)';
+      } catch (err) {
+        const pre = document.getElementById('sysLogPre');
+        if (pre) pre.textContent = err.message;
+      }
+    }
+
+    function switchSysLog(target) {
+      sysLogTarget = target;
+      renderSysLogsView(document.getElementById('centerContent'));
+    }
+
+    /* COLUMN 3: Inspector Rendering */
+    async function renderInspector(st, sync, forceFetch) {
+      const titleEl = document.getElementById('inspTitle');
+      const statusEl = document.getElementById('inspStatusTag');
+      const subEl = document.getElementById('inspSubtitle');
+      const bodyEl = document.getElementById('inspectorBody');
+
+      const w = (st.workloads || []).find(item => workloadKey(item) === selectedWorkloadKey);
+      if (!w) {
+        titleEl.textContent = '未选择服务';
+        statusEl.textContent = '-';
+        statusEl.className = 'tag';
+        subEl.textContent = '点击中间列表中的服务卡片查看详情';
+        bodyEl.innerHTML = `<div class="insp-card" style="color:var(--muted)">暂无选中项。</div>`;
+        return;
+      }
+
+      const isStopped = w.replicas === 0;
+      const driftedNs = new Set((sync.drifted_manifests || []).map(d => d.namespace));
+      const hasDrift = driftedNs.has(w.namespace);
+
+      titleEl.textContent = w.name;
+      statusEl.textContent = isStopped ? '0/0 Stopped' : '1/1 Running';
+      statusEl.className = `tag ${isStopped ? 'tag-stopped' : 'tag-running'}`;
+      subEl.textContent = `${w.namespace} · ${w.kind} · ${w.runtime}`;
+
+      if (inspectorTab === 'overview') {
+        const firstDomain = (w.domains && w.domains.length) ? w.domains[0] : null;
+        const domainSection = firstDomain ? `
+          <div class="insp-card">
+            <div class="insp-card-title">
+              <span>本地 Ingress 域名</span>
+              <a href="${esc(firstDomain.url)}" target="_blank" rel="noopener">新标签打开 ↗</a>
+            </div>
+            <div class="inline-input-row">
+              <input type="text" class="text-input" id="inspDomainInput" value="${esc(firstDomain.host)}" />
+              <button class="btn btn-xs btn-primary" onclick="saveInspectorDomain('${esc(w.namespace)}', '${esc(firstDomain.ingress)}', '${esc(firstDomain.host)}')">保存域名</button>
+            </div>
+          </div>
+        ` : `
+          <div class="insp-card">
+            <div class="insp-card-title"><span>访问方式</span></div>
+            <div style="font-size:12px;color:var(--muted)">内部 ClusterIP 服务（仅限集群内上游绑定访问，无外部 Ingress 域名）。</div>
+          </div>
+        `;
+
+        const artifactPath = w.kind === 'StatefulSet' ? (w.db_path || '-') : (w.wasm || '-');
+        const artifactLabel = w.kind === 'StatefulSet' ? '数据库路径' : 'Wasm 组件';
+
+        bodyEl.innerHTML = `
+          ${domainSection}
+
+          <div class="insp-card">
+            <div class="insp-card-title"><span>实例控制与运行指标</span></div>
+            <div style="display:flex;flex-wrap:wrap;gap:6px">
+              ${isStopped
+                ? `<button class="btn btn-xs btn-primary" onclick="scaleWorkload('${esc(w.namespace)}', '${esc(w.kind)}', '${esc(w.name)}', 1)">▶ 启动服务</button>`
+                : `<button class="btn btn-xs btn-danger-outline" onclick="scaleWorkload('${esc(w.namespace)}', '${esc(w.kind)}', '${esc(w.name)}', 0)">■ 停止释放</button>`
+              }
+              <button class="btn btn-xs" onclick="restartWorkload('${esc(w.namespace)}', '${esc(w.kind)}', '${esc(w.name)}', false)">↻ 重启</button>
+              ${w.kind === 'Deployment'
+                ? `<button class="btn btn-xs" ${w.has_build_command ? '' : 'disabled title="未配置 buildCommand"'} onclick="restartWorkload('${esc(w.namespace)}', '${esc(w.kind)}', '${esc(w.name)}', true)">重编译 Wasm</button>`
+                : ''}
+            </div>
+            <div class="kv-list" style="margin-top:4px">
+              <div class="kv-row"><span class="kv-key">内部端点</span><span class="kv-val">${esc(w.endpoint)}</span></div>
+              <div class="kv-row"><span class="kv-key">进程 PID</span><span class="kv-val">${w.pid ? `${w.pid} (重启 ${w.restarts})` : '未启动'}</span></div>
+              ${w.upstreams ? `<div class="kv-row"><span class="kv-key">上游绑定</span><span class="kv-val">${esc(w.upstreams)}</span></div>` : ''}
+              <div class="kv-row"><span class="kv-key">${artifactLabel}</span><span class="kv-val">${esc(artifactPath)}</span></div>
+            </div>
+          </div>
+
+          <div class="insp-card">
+            <div class="insp-card-title">
+              <span>声明式配置文件同步</span>
+              ${!w.mapped_file
+                ? '<span class="tag tag-warn">未落盘</span>'
+                : (hasDrift ? '<span class="tag tag-warn">● 待写回</span>' : '<span class="tag tag-running">✓ 已同步</span>')}
+            </div>
+            <div style="font-size:12px;color:var(--text-secondary)">
+              ${w.mapped_file
+                ? `映射清单: <code>manifests/${esc(w.mapped_file)}</code>`
+                : `该服务尚未写入 <code>${esc(sync.manifests_dir)}</code>，建议同步落盘以便统一纳管。`}
+            </div>
+            <div style="display:flex;gap:6px">
+              <button class="btn btn-xs ${(!w.mapped_file || hasDrift) ? 'btn-amber' : ''}" onclick="writebackNamespace('${esc(w.namespace)}')">同步写回 services 目录</button>
+              <button class="btn btn-xs" onclick="setInspectorTab('yaml')">查看 YAML</button>
+            </div>
+          </div>
+        `;
+      } else if (inspectorTab === 'logs') {
+        const key = workloadKey(w);
+        if (forceFetch || cachedLogsKey !== key) {
+          bodyEl.innerHTML = `<div class="insp-card" style="color:var(--muted)">正在加载 ${esc(w.name)} 日志...</div>`;
+          try {
+            const q = new URLSearchParams({ target: w.name, kind: w.kind, namespace: w.namespace, tail: '160' });
+            const data = await apiJson('/api/logs?' + q.toString());
+            cachedLogsKey = key;
+            cachedLogsText = data.logs || '(当前无日志输出，或该按需服务处于停止状态)';
+          } catch (err) {
+            cachedLogsText = '读取日志失败: ' + err.message;
+          }
+        }
+        bodyEl.innerHTML = `
+          <div class="insp-card">
+            <div class="insp-card-title">
+              <span>标准输出 / 错误日志</span>
+              <button class="btn btn-xs" onclick="cachedLogsKey=''; renderInspector(latestState, latestSync, true)">↻ 刷新</button>
+            </div>
+            <pre class="mono-box">${esc(cachedLogsText)}</pre>
+          </div>
+        `;
+      } else if (inspectorTab === 'yaml') {
+        if (forceFetch || cachedYamlNs !== w.namespace || !cachedYamlData) {
+          bodyEl.innerHTML = `<div class="insp-card" style="color:var(--muted)">正在读取 ${esc(w.namespace)} YAML 清单...</div>`;
+          try {
+            cachedYamlData = await apiJson('/api/yaml?namespace=' + encodeURIComponent(w.namespace));
+            cachedYamlNs = w.namespace;
+          } catch (err) {
+            cachedYamlData = { live_yaml: '# 读取失败: ' + err.message, mapped_path: null };
+          }
+        }
+        bodyEl.innerHTML = `
+          <div class="insp-card">
+            <div class="insp-card-title">
+              <span>${cachedYamlData.mapped_file ? `manifests/${esc(cachedYamlData.mapped_file)}` : '运行态导出 YAML'}</span>
+              <div style="display:flex;gap:5px">
+                <button class="btn btn-xs" onclick="navigator.clipboard.writeText(cachedYamlData?.live_yaml || '').then(() => showToast('YAML 已复制'))">复制</button>
+                <button class="btn btn-xs btn-primary" onclick="writebackNamespace('${esc(w.namespace)}')">写回磁盘</button>
+              </div>
+            </div>
+            <pre class="mono-box">${esc(cachedYamlData.live_yaml || '')}</pre>
+          </div>
+        `;
+      }
+    }
+
+    /* Mutations */
+    async function scaleWorkload(namespace, kind, name, replicas) {
+      try {
+        showToast(`${replicas === 1 ? '正在启动' : '正在停止'} ${namespace}/${name}...`);
+        await apiJson('/api/workloads/scale', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ namespace, kind, name, replicas, auto_sync: isAutoSync() })
+        });
+        cachedYamlNs = '';
+        cachedLogsKey = '';
+        await refreshAll(false);
+        showToast(`${namespace}/${name} 已${replicas === 1 ? '启动' : '停止'}${isAutoSync() ? '（已同步写回 YAML）' : '（仅修改运行态，待写回）'}`);
+      } catch (err) {
+        showToast('操作失败: ' + err.message, true);
+      }
+    }
+
+    async function restartWorkload(namespace, kind, name, build) {
+      try {
+        showToast(`${build ? '正在重编译并重启' : '正在重启'} ${namespace}/${name}...`);
+        await apiJson('/api/workloads/restart', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ namespace, kind, name, build })
+        });
+        cachedLogsKey = '';
+        await refreshAll(false);
+        showToast(`${namespace}/${name} 已重启`);
+      } catch (err) {
+        showToast('重启失败: ' + err.message, true);
+      }
+    }
+
+    async function saveInspectorDomain(namespace, ingress, oldHost) {
+      const inp = document.getElementById('inspDomainInput');
+      if (!inp) return;
+      const newHost = inp.value.trim();
+      if (!newHost || newHost === oldHost) return;
+      try {
+        await apiJson('/api/ingresses/host', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ namespace, ingress, old_host: oldHost, new_host: newHost, auto_sync: isAutoSync() })
+        });
+        cachedYamlNs = '';
+        await refreshAll(false);
+        showToast(`域名已更新为 ${newHost} 并热重载网关`);
+      } catch (err) {
+        showToast('更新域名失败: ' + err.message, true);
+      }
+    }
+
+    async function toggleCron(namespace, name, suspend) {
+      try {
+        await apiJson('/api/cronjobs/toggle', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ namespace, name, suspend, auto_sync: isAutoSync() })
+        });
+        cachedYamlNs = '';
+        await refreshAll(false);
+        showToast(`定时任务 ${name} 已${suspend ? '暂停' : '恢复'}`);
+      } catch (err) {
+        showToast('操作失败: ' + err.message, true);
+      }
+    }
+
+    async function triggerCron(namespace, name) {
+      try {
+        const res = await apiJson('/api/cronjobs/trigger', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ namespace, name })
+        });
+        await refreshAll(false);
+        showToast((res.lines && res.lines[0]) || '已触发执行');
+      } catch (err) {
+        showToast('触发失败: ' + err.message, true);
+      }
+    }
+
+    async function writebackNamespace(namespace) {
+      try {
+        await apiJson('/api/sync/writeback', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ namespace })
+        });
+        cachedYamlNs = '';
+        await refreshAll(false);
+        showToast(`${namespace} 配置已写回 services/manifests`);
+      } catch (err) {
+        showToast('写回失败: ' + err.message, true);
+      }
+    }
+
+    async function writebackAll() {
+      try {
+        await apiJson('/api/sync/writeback', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({})
+        });
+        cachedYamlNs = '';
+        await refreshAll(false);
+        showToast('全部运行态变更已同步写回 services/manifests');
+      } catch (err) {
+        showToast('同步写回失败: ' + err.message, true);
+      }
+    }
+
+    async function reloadFromServices() {
+      try {
+        showToast('正在从 services/manifests 重新对齐集群...');
+        await apiJson('/api/sync/reload', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ prune: false })
+        });
+        cachedYamlNs = '';
+        await refreshAll(false);
+        showToast('已按 services/manifests 磁盘配置重新对齐');
+      } catch (err) {
+        showToast('重新加载失败: ' + err.message, true);
+      }
+    }
+
+    async function importProject(projectDir) {
+      try {
+        showToast('正在导入项目配置...');
+        await apiJson('/api/sync/import-project', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ project_dir: projectDir, apply: true })
+        });
+        await refreshAll(false);
+        showToast('已导入到 services/manifests');
+      } catch (err) {
+        showToast('导入失败: ' + err.message, true);
+      }
+    }
+
+    function openDriftDiffModal() {
+      if (!latestSync) return;
+      const body = document.getElementById('diffModalBody');
+      let html = '';
+      for (const d of latestSync.drifted_manifests || []) {
+        html += `<div style="margin-bottom:16px">
+          <div style="font-weight:600;color:var(--amber-text);margin-bottom:6px">manifests/${esc(d.filename)} (${esc(d.namespace)}) — ${esc(d.diff_items.join('；'))}</div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+            <div><div style="font-size:11.5px;color:var(--muted);margin-bottom:4px">磁盘文件 (manifests/${esc(d.filename)})</div><pre class="mono-box">${esc(d.file_yaml)}</pre></div>
+            <div><div style="font-size:11.5px;color:var(--green-text);margin-bottom:4px">当前运行态 (待写回)</div><pre class="mono-box">${esc(d.live_yaml)}</pre></div>
+          </div>
+        </div>`;
+      }
+      for (const u of latestSync.unmapped_namespaces || []) {
+        html += `<div style="margin-bottom:12px">
+          <div style="font-weight:600;color:var(--amber-text);margin-bottom:4px">未收纳命名空间: ${esc(u.namespace)}</div>
+          <pre class="mono-box">来源: ${esc(u.applied_from_path || '(运行态)')}\n工作负载: ${esc(u.workloads.join(', '))}</pre>
+        </div>`;
+      }
+      body.innerHTML = html || '<div style="color:var(--muted)">当前无差异。</div>';
+      document.getElementById('diffModal').classList.add('open');
+    }
+
+    function closeDiffModal() {
+      document.getElementById('diffModal').classList.remove('open');
+    }
+
+    refreshAll(false);
+    setInterval(() => refreshAll(false), 5000);
+  </script>
+</body>
+</html>
