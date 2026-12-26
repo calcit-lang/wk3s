@@ -12,18 +12,23 @@ use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
-use crate::daemon::{read_tail_lines, run_daemon_loop};
+use crate::daemon::{backup_redb_file, is_rotated_archive_file, read_tail_lines, run_daemon_loop};
 use crate::ipc::{DaemonRequest, DaemonResponse};
+use crate::k8s_export::{export_resources_to_k8s_yaml, K8sExportOptions, DEFAULT_K8S_IMAGE_PREFIX};
+use crate::launchd::{
+    install_launch_agent, query_launch_agent_status, uninstall_launch_agent, LAUNCHD_LABEL,
+};
 use crate::model::{
     load_manifests_from_path, load_manifests_from_path_with_sources, split_ns_key, ClusterState,
     ResourceRef, DEFAULT_GATEWAY_PORT, DEFAULT_NAMESPACE,
 };
 use crate::paths::{format_age, Wk3sPaths};
 use crate::sync::{
-    compute_sync_status, export_all_to_services_dir, export_namespace_to_services_dir,
-    SyncStatusReport,
+    collect_live_namespace_resources, compute_sync_status, export_all_to_services_dir,
+    export_namespace_to_services_dir, scan_namespace_manifest_files, SyncStatusReport,
 };
 
+const ANSI_RED: &str = "\x1b[31m";
 const ANSI_YELLOW: &str = "\x1b[33m";
 const ANSI_GREEN: &str = "\x1b[32m";
 const ANSI_BOLD: &str = "\x1b[1m";
@@ -47,6 +52,11 @@ pub enum Commands {
         #[command(subcommand)]
         action: ClusterAction,
     },
+    /// Manage macOS launchd login auto-start LaunchAgent (org.calcit-lang.wk3s)
+    System {
+        #[command(subcommand)]
+        action: SystemAction,
+    },
     /// Alias for 'wk3s cluster status'
     Status,
     /// Apply declarative Kubernetes-style YAML manifest(s)
@@ -62,6 +72,10 @@ pub enum Commands {
         #[command(subcommand)]
         action: SyncAction,
     },
+    /// Create an on-demand snapshot backup of StatefulSet .redb databases in <db_parent>/backups/
+    Backup(BackupArgs),
+    /// Export wk3s manifests or live namespace into standard Linux k3s + SpinKube multi-doc YAML
+    ExportK8s(ExportK8sArgs),
     /// Print logs for a workload (Deployment/StatefulSet), 'caddy', or 'daemon'
     Logs(LogsArgs),
     /// Inspect registered Ingress hosts, macOS *.localhost routing, and /etc/hosts hints
@@ -185,6 +199,42 @@ pub struct GetArgs {
     pub output: Option<String>,
 }
 
+#[derive(Debug, Subcommand)]
+pub enum SystemAction {
+    /// Install and load ~/Library/LaunchAgents/org.calcit-lang.wk3s.plist for macOS login auto-start
+    Install {
+        #[arg(long, default_value_t = DEFAULT_GATEWAY_PORT)]
+        gateway_port: u16,
+    },
+    /// Unload LaunchAgent and remove ~/Library/LaunchAgents/org.calcit-lang.wk3s.plist
+    Uninstall,
+    /// Report macOS LaunchAgent installation/load state alongside Control Plane status
+    Status,
+}
+
+#[derive(Debug, Args)]
+pub struct BackupArgs {
+    /// Filter backup to a specific namespace (backs up all namespaces when omitted)
+    #[arg(short = 'n', long = "namespace")]
+    pub namespace: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ExportK8sArgs {
+    /// Input wk3s YAML manifest file or directory (exports from live/persisted state when omitted)
+    #[arg(short = 'f', long = "filename")]
+    pub filename: Option<PathBuf>,
+    /// Target namespace to export
+    #[arg(short = 'n', long = "namespace")]
+    pub namespace: Option<String>,
+    /// OCI registry image prefix for exported SpinKube SpinApp & StatefulSet images
+    #[arg(long, default_value = DEFAULT_K8S_IMAGE_PREFIX)]
+    pub image_prefix: String,
+    /// Write exported multi-document YAML to file instead of stdout
+    #[arg(short = 'o', long = "output")]
+    pub output: Option<PathBuf>,
+}
+
 #[derive(Debug, Args)]
 pub struct LogsArgs {
     /// Workload name (or deploy/<name>, sts/<name>), 'caddy', or 'daemon'
@@ -221,10 +271,13 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             ClusterAction::Down => cmd_cluster_down(&paths).await,
             ClusterAction::Status => cmd_cluster_status(&paths).await,
         },
+        Commands::System { action } => cmd_system(&paths, action).await,
         Commands::Status => cmd_cluster_status(&paths).await,
         Commands::Apply(args) => cmd_apply(&paths, args).await,
         Commands::Scale(args) => cmd_scale(&paths, args).await,
         Commands::Sync { action } => cmd_sync(&paths, action).await,
+        Commands::Backup(args) => cmd_backup(&paths, args).await,
+        Commands::ExportK8s(args) => cmd_export_k8s(&paths, args).await,
         Commands::Delete(args) => cmd_delete(&paths, args).await,
         Commands::Get(args) => cmd_get(&paths, args).await,
         Commands::Logs(args) => cmd_logs(&paths, args).await,
@@ -517,16 +570,41 @@ async fn cmd_cluster_status(paths: &Wk3sPaths) -> Result<()> {
         .filter(|s| s.resource.spec.effective_replicas() == 0)
         .count();
 
+    let crash_deps = state
+        .deployments
+        .values()
+        .filter(|d| d.resource.spec.effective_replicas() > 0 && d.status == "CrashLoopBackOff")
+        .count();
+    let crash_sts = state
+        .stateful_sets
+        .values()
+        .filter(|s| s.resource.spec.effective_replicas() > 0 && s.status == "CrashLoopBackOff")
+        .count();
+
     println!("\nResources:");
     println!("  Namespaces:     {}", state.namespaces.len());
-    println!(
-        "  StatefulSets:   {}/{} active ready ({} on-demand 0/0 stopped)",
-        running_sts, active_sts, stopped_sts
-    );
-    println!(
-        "  Deployments:    {}/{} active ready ({} on-demand 0/0 stopped)",
-        running_deps, active_deps, stopped_deps
-    );
+    if crash_sts > 0 {
+        println!(
+            "  StatefulSets:   {}/{} active ready ({} CrashLoopBackOff, {} on-demand 0/0 stopped)",
+            running_sts, active_sts, crash_sts, stopped_sts
+        );
+    } else {
+        println!(
+            "  StatefulSets:   {}/{} active ready ({} on-demand 0/0 stopped)",
+            running_sts, active_sts, stopped_sts
+        );
+    }
+    if crash_deps > 0 {
+        println!(
+            "  Deployments:    {}/{} active ready ({} CrashLoopBackOff, {} on-demand 0/0 stopped)",
+            running_deps, active_deps, crash_deps, stopped_deps
+        );
+    } else {
+        println!(
+            "  Deployments:    {}/{} active ready ({} on-demand 0/0 stopped)",
+            running_deps, active_deps, stopped_deps
+        );
+    }
     println!("  Services:       {}", state.services.len());
     println!("  Ingresses:      {}", state.ingresses.len());
     println!("  CronJobs:       {}", state.cron_jobs.len());
@@ -539,16 +617,19 @@ async fn cmd_cluster_status(paths: &Wk3sPaths) -> Result<()> {
     for ing in state.ingresses.values() {
         let ns = ing.resource.metadata.effective_namespace();
         for rule in &ing.resource.spec.rules {
-            for p in &ing.resource.spec.rules[0..0] {
-                let _ = p;
-            }
             for p in &rule.http.paths {
-                let target_desc = match state.resolve_service_target(ns, &p.backend.service.name) {
-                    Ok(t) if t.desired_replicas == 0 => {
-                        format!("{} (0/0 Stopped -> 503 start via Console)", t.service_key)
+                let target_desc = if let Some(static_dir) = &p.static_dir {
+                    format!("staticDir ({})", static_dir)
+                } else if let Some(backend) = &p.backend {
+                    match state.resolve_service_target(ns, &backend.service.name) {
+                        Ok(t) if t.desired_replicas == 0 => {
+                            format!("{} (0/0 Stopped -> 503 start via Console)", t.service_key)
+                        }
+                        Ok(t) => format!("{} (127.0.0.1:{})", t.service_key, t.target_port),
+                        Err(_) => format!("{}/{} (unresolved)", ns, backend.service.name),
                     }
-                    Ok(t) => format!("{} (127.0.0.1:{})", t.service_key, t.target_port),
-                    Err(_) => format!("{}/{} (unresolved)", ns, p.backend.service.name),
+                } else {
+                    "(unconfigured)".to_string()
                 };
                 println!(
                     "  http://{}:{}{}  ->  {}",
@@ -1123,10 +1204,16 @@ fn matches_filters(
 }
 
 fn format_ready_status(desired_replicas: u32, status: &str) -> (&'static str, String) {
+    use std::io::IsTerminal;
     if desired_replicas == 0 {
         ("0/0", "Stopped".to_string())
     } else if status == "Running" {
         ("1/1", "Running".to_string())
+    } else if status == "CrashLoopBackOff" && std::io::stdout().is_terminal() {
+        (
+            "0/1",
+            format!("{}{}CrashLoopBackOff{}", ANSI_RED, ANSI_BOLD, ANSI_RESET),
+        )
     } else {
         ("0/1", status.to_string())
     }
@@ -1603,6 +1690,23 @@ fn print_Resource_table(rows: &[Vec<String>], ns_filter: Option<&str>) {
     print_table(rows);
 }
 
+fn visible_str_width(s: &str) -> usize {
+    let mut width = 0usize;
+    let mut in_ansi = false;
+    for ch in s.chars() {
+        if in_ansi {
+            if ch == 'm' {
+                in_ansi = false;
+            }
+        } else if ch == '\x1b' {
+            in_ansi = true;
+        } else {
+            width += 1;
+        }
+    }
+    width
+}
+
 fn print_table(rows: &[Vec<String>]) {
     if rows.is_empty() {
         return;
@@ -1612,7 +1716,7 @@ fn print_table(rows: &[Vec<String>]) {
     for row in rows {
         for (i, cell) in row.iter().enumerate() {
             if i < cols {
-                widths[i] = widths[i].max(cell.len());
+                widths[i] = widths[i].max(visible_str_width(cell));
             }
         }
     }
@@ -1623,8 +1727,11 @@ fn print_table(rows: &[Vec<String>]) {
             if i + 1 == row.len() {
                 line.push_str(cell);
             } else {
-                let pad = widths[i] + 3;
-                line.push_str(&format!("{:<width$}", cell, width = pad));
+                let pad_spaces = (widths[i] + 3).saturating_sub(visible_str_width(cell));
+                line.push_str(cell);
+                for _ in 0..pad_spaces {
+                    line.push(' ');
+                }
             }
         }
         println!("{}", line);
@@ -1688,7 +1795,7 @@ fn print_deployment_logs(paths: &Wk3sPaths, ns: &str, name: &str, tail: usize) -
         if let Ok(entries) = fs::read_dir(&comp_logs_dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                if p.is_file() {
+                if p.is_file() && !is_rotated_archive_file(&p) {
                     let content = read_tail_lines(&p, tail);
                     if !content.trim().is_empty() {
                         println!(
@@ -1753,7 +1860,13 @@ async fn cmd_hosts(paths: &Wk3sPaths) -> Result<()> {
                 .http
                 .paths
                 .iter()
-                .map(|p| format!("{}/{}", ns, p.backend.service.name))
+                .map(|p| {
+                    if let Some(b) = &p.backend {
+                        format!("{}/{}", ns, b.service.name)
+                    } else {
+                        format!("{}/staticDir", ns)
+                    }
+                })
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
@@ -1761,17 +1874,23 @@ async fn cmd_hosts(paths: &Wk3sPaths) -> Result<()> {
             let status_desc = rule
                 .http
                 .paths
-                .first()
-                .and_then(|p| {
-                    state
-                        .resolve_service_target(ns, &p.backend.service.name)
-                        .ok()
-                })
-                .map(|t| {
-                    if t.desired_replicas == 0 {
-                        "0/0 Stopped (On-Demand)".to_string()
+                .iter()
+                .find_map(|p| {
+                    if let Some(b) = &p.backend {
+                        state
+                            .resolve_service_target(ns, &b.service.name)
+                            .ok()
+                            .map(|t| {
+                                if t.desired_replicas == 0 {
+                                    "0/0 Stopped (On-Demand)".to_string()
+                                } else {
+                                    "1/1 Active".to_string()
+                                }
+                            })
+                    } else if p.static_dir.is_some() {
+                        Some("Static Files (Caddy)".to_string())
                     } else {
-                        "1/1 Active".to_string()
+                        None
                     }
                 })
                 .unwrap_or_else(|| "-".to_string());
@@ -1806,5 +1925,169 @@ async fn cmd_hosts(paths: &Wk3sPaths) -> Result<()> {
         "Optional port-80 Caddy snippet: {}",
         paths.port80_snippet_path().display()
     );
+    Ok(())
+}
+
+async fn cmd_system(paths: &Wk3sPaths, action: SystemAction) -> Result<()> {
+    match action {
+        SystemAction::Install { gateway_port } => {
+            let plist_path = install_launch_agent(paths, gateway_port)?;
+            println!(
+                "installed & loaded LaunchAgent '{}' -> {}",
+                LAUNCHD_LABEL,
+                plist_path.display()
+            );
+            println!(
+                "wk3s daemon will now auto-start on macOS login (gateway=http://*.wasi.localhost:{})",
+                gateway_port
+            );
+            Ok(())
+        }
+        SystemAction::Uninstall => {
+            let (plist_path, removed) = uninstall_launch_agent()?;
+            if removed {
+                println!(
+                    "unloaded & removed LaunchAgent '{}' ({})",
+                    LAUNCHD_LABEL,
+                    plist_path.display()
+                );
+            } else {
+                println!(
+                    "LaunchAgent '{}' was not installed ({})",
+                    LAUNCHD_LABEL,
+                    plist_path.display()
+                );
+            }
+            Ok(())
+        }
+        SystemAction::Status => {
+            let agent = query_launch_agent_status()?;
+            println!("macOS LaunchAgent:");
+            println!("  Label:          {}", agent.label);
+            println!("  Plist:          {}", agent.plist_path.display());
+            println!(
+                "  Installed:      {}",
+                if agent.installed { "Yes" } else { "No" }
+            );
+            match (agent.loaded, agent.launchctl_detail) {
+                (true, Some(detail)) => println!("  Loaded:         Yes ({})", detail),
+                (true, None) => println!("  Loaded:         Yes"),
+                (false, _) => println!("  Loaded:         No"),
+            }
+            println!();
+            cmd_cluster_status(paths).await
+        }
+    }
+}
+
+async fn cmd_backup(paths: &Wk3sPaths, args: BackupArgs) -> Result<()> {
+    let (_running, _pid, state) = load_live_or_disk_state(paths).await?;
+    let ns_filter = args.namespace.as_deref();
+    let mut backed_up = 0usize;
+    let mut matched_any = false;
+
+    for (key, sts) in &state.stateful_sets {
+        let (ns, name) = split_ns_key(key);
+        if ns_filter.map(|f| f != ns).unwrap_or(false) {
+            continue;
+        }
+        let Some(u) = &sts.resource.spec.unionid else {
+            continue;
+        };
+        matched_any = true;
+        let db_path = Path::new(&u.db_path);
+        match backup_redb_file(db_path, "snapshot", None)? {
+            Some(backup_path) => {
+                println!(
+                    "backed up statefulset/{}/{}: {} -> {}",
+                    ns,
+                    name,
+                    db_path.display(),
+                    backup_path.display()
+                );
+                backed_up += 1;
+            }
+            None => {
+                println!(
+                    "skipped statefulset/{}/{}: database file does not exist yet ({})",
+                    ns,
+                    name,
+                    db_path.display()
+                );
+            }
+        }
+    }
+
+    if !matched_any {
+        match ns_filter {
+            Some(ns) => println!("No unionid StatefulSets found in namespace '{}'.", ns),
+            None => println!("No unionid StatefulSets registered in cluster state."),
+        }
+    } else {
+        println!("completed {} database backup(s)", backed_up);
+    }
+    Ok(())
+}
+
+async fn cmd_export_k8s(paths: &Wk3sPaths, args: ExportK8sArgs) -> Result<()> {
+    let resources = if let Some(file_path) = &args.filename {
+        let loaded = load_manifests_from_path(file_path)?;
+        if let Some(ns) = args.namespace.as_deref() {
+            loaded
+                .into_iter()
+                .filter(|r| r.namespace() == ns)
+                .collect::<Vec<_>>()
+        } else {
+            loaded
+        }
+    } else {
+        let (_running, _pid, state) = load_live_or_disk_state(paths).await?;
+        if let Some(ns) = args.namespace.as_deref() {
+            let mut live = collect_live_namespace_resources(&state, ns);
+            if live.is_empty() {
+                let mapped = scan_namespace_manifest_files(&paths.resolve_services_dir());
+                if let Some(disk_file) = mapped.get(ns) {
+                    live = load_manifests_from_path(disk_file)?
+                        .into_iter()
+                        .filter(|r| r.namespace() == ns)
+                        .collect();
+                }
+            }
+            live
+        } else {
+            let mut all = Vec::new();
+            for ns in state.active_namespaces() {
+                if state.namespace_has_resources(&ns) {
+                    all.extend(collect_live_namespace_resources(&state, &ns));
+                }
+            }
+            all
+        }
+    };
+
+    if resources.is_empty() {
+        bail!("no resources found to export (pass '-f <manifest.yaml>' or '-n <namespace>')");
+    }
+
+    let opts = K8sExportOptions {
+        image_prefix: args.image_prefix,
+    };
+    let k8s_yaml = export_resources_to_k8s_yaml(&resources, &opts)?;
+
+    if let Some(out_path) = args.output {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(&out_path, &k8s_yaml)
+            .with_context(|| format!("failed to write {}", out_path.display()))?;
+        println!(
+            "exported Linux k3s + SpinKube manifest -> {}",
+            out_path.display()
+        );
+    } else {
+        print!("{}", k8s_yaml);
+    }
     Ok(())
 }

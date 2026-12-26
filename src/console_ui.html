@@ -432,6 +432,7 @@
     .dot-green { background: var(--green); }
     .dot-gray { background: #d1d5db; }
     .dot-amber { background: var(--amber); }
+    .dot-red { background: var(--red); }
 
     .tag {
       display: inline-flex;
@@ -460,6 +461,12 @@
       background: var(--amber-bg);
       border-color: var(--amber-border);
       color: var(--amber-text);
+    }
+    .tag-crash {
+      background: var(--red-bg);
+      border-color: var(--red-border);
+      color: var(--red-text);
+      font-weight: 600;
     }
 
     /* Buttons */
@@ -599,7 +606,7 @@
     }
     .inspector-tabs {
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
+      grid-template-columns: repeat(4, 1fr);
       gap: 3px;
       background: #e5e7eb;
       padding: 2px;
@@ -857,9 +864,10 @@
         </div>
         <div class="inspector-sub" id="inspSubtitle">点击中间列表卡片查看详情、日志与 YAML</div>
         <div class="inspector-tabs">
-          <button class="insp-tab active" data-tab="overview" onclick="setInspectorTab('overview')">概览与操作</button>
+          <button class="insp-tab active" data-tab="overview" onclick="setInspectorTab('overview')">概览</button>
           <button class="insp-tab" data-tab="logs" onclick="setInspectorTab('logs')">实时日志</button>
           <button class="insp-tab" data-tab="yaml" onclick="setInspectorTab('yaml')">YAML 清单</button>
+          <button class="insp-tab" data-tab="k8s" onclick="setInspectorTab('k8s')">导出 k8s 清单</button>
         </div>
       </div>
       <div class="inspector-body" id="inspectorBody"></div>
@@ -897,6 +905,9 @@
     let cachedLogsText = '';
     let cachedYamlNs = '';
     let cachedYamlData = null;
+    let cachedK8sNs = '';
+    let cachedK8sPrefix = localStorage.getItem('wk3s_k8s_image_prefix') || 'ghcr.io/example/apps';
+    let cachedK8sYaml = '';
 
     const autoSyncEl = document.getElementById('autoSyncCheckbox');
     const savedAutoSync = localStorage.getItem('wk3s_auto_sync');
@@ -932,6 +943,42 @@
 
     function workloadKey(w) {
       return `${w.namespace}/${w.kind}/${w.name}`;
+    }
+
+    function workloadBadgeInfo(w) {
+      if (w.replicas === 0) {
+        return {
+          dot: 'dot-gray',
+          tag: 'tag-stopped',
+          cardLabel: '已停止 0/0',
+          inspLabel: '0/0 Stopped'
+        };
+      }
+      if (w.status === 'CrashLoopBackOff') {
+        const retrySuffix = (typeof w.retry_in_secs === 'number' && w.retry_in_secs > 0)
+          ? ` · ${w.retry_in_secs}s 后重试`
+          : '';
+        return {
+          dot: 'dot-red',
+          tag: 'tag-crash',
+          cardLabel: `CrashLoopBackOff (0/1${retrySuffix})`,
+          inspLabel: '0/1 CrashLoopBackOff'
+        };
+      }
+      if (w.status === 'Running') {
+        return {
+          dot: 'dot-green',
+          tag: 'tag-running',
+          cardLabel: '运行中 1/1',
+          inspLabel: '1/1 Running'
+        };
+      }
+      return {
+        dot: 'dot-amber',
+        tag: 'tag-warn',
+        cardLabel: `${w.status || 'Pending'} 0/1`,
+        inspLabel: `0/1 ${w.status || 'Pending'}`
+      };
     }
 
     async function apiJson(url, opts) {
@@ -1014,6 +1061,7 @@
       if (changed) {
         cachedLogsKey = '';
         cachedYamlNs = '';
+        cachedK8sNs = '';
       }
       if (latestState && latestSync) {
         renderCenter(latestState, latestSync);
@@ -1178,6 +1226,8 @@
         const key = workloadKey(w);
         const isSelected = key === selectedWorkloadKey;
         const isStopped = w.replicas === 0;
+        const isCrashLoop = !isStopped && w.status === 'CrashLoopBackOff';
+        const badge = workloadBadgeInfo(w);
         const hasDrift = driftedNs.has(w.namespace);
 
         const domainsHtml = (w.domains && w.domains.length)
@@ -1194,18 +1244,18 @@
           <div class="s-card ${isSelected ? 'selected' : ''} ${isStopped ? 'stopped' : ''}" onclick="selectWorkload('${esc(key)}')">
             <div class="s-row-top">
               <div class="s-identity">
-                <span class="dot ${isStopped ? 'dot-gray' : 'dot-green'}"></span>
+                <span class="dot ${badge.dot}"></span>
                 <span class="s-name">${esc(w.name)}</span>
                 <span class="tag">${esc(w.namespace)}</span>
                 <span class="tag">${esc(w.runtime)}</span>
-                <span class="tag ${isStopped ? 'tag-stopped' : 'tag-running'}">${isStopped ? '已停止 0/0' : '运行中 1/1'}</span>
+                <span class="tag ${badge.tag}">${esc(badge.cardLabel)}</span>
               </div>
               <div style="display:flex;gap:6px;align-items:center" onclick="event.stopPropagation()">
                 ${isStopped
                   ? `<button class="btn btn-xs btn-green-outline" onclick="scaleWorkload('${esc(w.namespace)}', '${esc(w.kind)}', '${esc(w.name)}', 1)">▶ 启动</button>`
                   : `<button class="btn btn-xs btn-danger-outline" onclick="scaleWorkload('${esc(w.namespace)}', '${esc(w.kind)}', '${esc(w.name)}', 0)">■ 停止</button>`
                 }
-                <button class="btn btn-xs" onclick="restartWorkload('${esc(w.namespace)}', '${esc(w.kind)}', '${esc(w.name)}', false)" title="重启进程">↻</button>
+                <button class="btn btn-xs ${isCrashLoop ? 'btn-amber' : ''}" onclick="restartWorkload('${esc(w.namespace)}', '${esc(w.kind)}', '${esc(w.name)}', false)" title="${isCrashLoop ? '清除退避并立即重试' : '重启进程'}">${isCrashLoop ? '↻ 立即重试' : '↻'}</button>
               </div>
             </div>
             <div class="s-row-bottom">
@@ -1370,15 +1420,32 @@
       }
 
       const isStopped = w.replicas === 0;
+      const isCrashLoop = !isStopped && w.status === 'CrashLoopBackOff';
+      const badge = workloadBadgeInfo(w);
       const driftedNs = new Set((sync.drifted_manifests || []).map(d => d.namespace));
       const hasDrift = driftedNs.has(w.namespace);
 
       titleEl.textContent = w.name;
-      statusEl.textContent = isStopped ? '0/0 Stopped' : '1/1 Running';
-      statusEl.className = `tag ${isStopped ? 'tag-stopped' : 'tag-running'}`;
+      statusEl.textContent = badge.inspLabel;
+      statusEl.className = `tag ${badge.tag}`;
       subEl.textContent = `${w.namespace} · ${w.kind} · ${w.runtime}`;
 
       if (inspectorTab === 'overview') {
+        const crashAlertHtml = isCrashLoop ? `
+          <div class="insp-card" style="background:var(--red-bg);border-color:var(--red-border)">
+            <div class="insp-card-title" style="color:var(--red-text)">
+              <span>⚠ CrashLoopBackOff 指数退避保护中</span>
+              <span class="tag tag-crash">#${w.consecutive_failures || 1}</span>
+            </div>
+            <div style="font-size:12px;color:var(--red-text)">
+              进程异常退出，当前退避等待 ${typeof w.retry_in_secs === 'number' ? w.retry_in_secs + ' 秒后自动重试' : '下一次调度'}。修复后点击下方按钮可立即清除退避重试。
+            </div>
+            <div style="display:flex;gap:6px">
+              <button class="btn btn-xs btn-primary" onclick="restartWorkload('${esc(w.namespace)}', '${esc(w.kind)}', '${esc(w.name)}', false)">↻ 清除退避并立即重试</button>
+              <button class="btn btn-xs" onclick="setInspectorTab('logs')">查看崩溃日志</button>
+            </div>
+          </div>
+        ` : '';
         const firstDomain = (w.domains && w.domains.length) ? w.domains[0] : null;
         const domainSection = firstDomain ? `
           <div class="insp-card">
@@ -1398,10 +1465,11 @@
           </div>
         `;
 
-        const artifactPath = w.kind === 'StatefulSet' ? (w.db_path || '-') : (w.wasm || '-');
-        const artifactLabel = w.kind === 'StatefulSet' ? '数据库路径' : 'Wasm 组件';
+        const artifactPath = w.kind === 'StatefulSet' ? (w.db_path || w.wasm || '-') : (w.wasm || '-');
+        const artifactLabel = (w.kind === 'StatefulSet' && w.db_path) ? '数据库路径' : 'Wasm 组件';
 
         bodyEl.innerHTML = `
+          ${crashAlertHtml}
           ${domainSection}
 
           <div class="insp-card">
@@ -1436,9 +1504,10 @@
                 ? `映射清单: <code>manifests/${esc(w.mapped_file)}</code>`
                 : `该服务尚未写入 <code>${esc(sync.manifests_dir)}</code>，建议同步落盘以便统一纳管。`}
             </div>
-            <div style="display:flex;gap:6px">
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
               <button class="btn btn-xs ${(!w.mapped_file || hasDrift) ? 'btn-amber' : ''}" onclick="writebackNamespace('${esc(w.namespace)}')">同步写回 services 目录</button>
               <button class="btn btn-xs" onclick="setInspectorTab('yaml')">查看 YAML</button>
+              <button class="btn btn-xs" onclick="setInspectorTab('k8s')">导出 k8s 清单</button>
             </div>
           </div>
         `;
@@ -1486,6 +1555,45 @@
             <pre class="mono-box">${esc(cachedYamlData.live_yaml || '')}</pre>
           </div>
         `;
+      } else if (inspectorTab === 'k8s') {
+        if (forceFetch || cachedK8sNs !== w.namespace || !cachedK8sYaml) {
+          bodyEl.innerHTML = `<div class="insp-card" style="color:var(--muted)">正在生成 ${esc(w.namespace)} 的 Linux k3s / SpinKube 清单...</div>`;
+          try {
+            const q = new URLSearchParams({ namespace: w.namespace, image_prefix: cachedK8sPrefix });
+            const res = await apiJson('/api/export-k8s?' + q.toString());
+            cachedK8sNs = w.namespace;
+            cachedK8sYaml = res.k8s_yaml || '';
+          } catch (err) {
+            cachedK8sYaml = '# 导出失败: ' + err.message;
+          }
+        }
+        bodyEl.innerHTML = `
+          <div class="insp-card">
+            <div class="insp-card-title">
+              <span>Linux k3s + SpinKube 生产清单</span>
+              <button class="btn btn-xs btn-primary" onclick="navigator.clipboard.writeText(cachedK8sYaml || '').then(() => showToast('Linux k3s 清单已复制'))">复制 YAML</button>
+            </div>
+            <div style="font-size:11.5px;color:var(--muted)">将当前命名空间同一份 <code>.wasm</code> 转换为 <code>SpinApp (containerd-shim-spin)</code> 与集群内 DNS 拓扑。</div>
+            <div class="inline-input-row">
+              <input type="text" class="text-input" id="k8sPrefixInput" value="${esc(cachedK8sPrefix)}" placeholder="ghcr.io/example/apps" />
+              <button class="btn btn-xs" onclick="reloadK8sExport('${esc(w.namespace)}')">更新前缀</button>
+            </div>
+            <pre class="mono-box">${esc(cachedK8sYaml)}</pre>
+          </div>
+        `;
+      }
+    }
+
+    async function reloadK8sExport(ns) {
+      const inp = document.getElementById('k8sPrefixInput');
+      if (inp && inp.value.trim()) {
+        cachedK8sPrefix = inp.value.trim();
+        localStorage.setItem('wk3s_k8s_image_prefix', cachedK8sPrefix);
+      }
+      cachedK8sNs = '';
+      cachedK8sYaml = '';
+      if (latestState && latestSync) {
+        await renderInspector(latestState, latestSync, true);
       }
     }
 

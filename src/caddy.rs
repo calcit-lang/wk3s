@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use serde::Serialize;
 
 use crate::model::ClusterState;
@@ -13,13 +13,27 @@ pub struct RenderedGateway {
 }
 
 #[derive(Debug, Clone)]
+enum RouteTarget {
+    StaticDir(String),
+    Service {
+        target_port: u16,
+        service_label: String,
+        workload_label: String,
+        desired_replicas: u32,
+    },
+}
+
+impl RouteTarget {
+    fn is_static(&self) -> bool {
+        matches!(self, Self::StaticDir(_))
+    }
+}
+
+#[derive(Debug, Clone)]
 struct HostRoute {
     path: String,
     path_type: String,
-    target_port: u16,
-    service_label: String,
-    workload_label: String,
-    desired_replicas: u32,
+    target: RouteTarget,
 }
 
 #[derive(Serialize)]
@@ -52,7 +66,6 @@ pub fn render_gateway_configs(state: &ClusterState) -> Result<RenderedGateway> {
             let host = rule.host.trim().to_ascii_lowercase();
             let entry = host_routes.entry(host).or_default();
             for p in &rule.http.paths {
-                let target = state.resolve_service_target(ns, &p.backend.service.name)?;
                 let norm_path = if p.path.trim().is_empty() {
                     "/".to_string()
                 } else if p.path.starts_with('/') {
@@ -60,13 +73,35 @@ pub fn render_gateway_configs(state: &ClusterState) -> Result<RenderedGateway> {
                 } else {
                     format!("/{}", p.path.trim())
                 };
+
+                let target = if let Some(static_dir) =
+                    p.static_dir.as_deref().filter(|s| !s.trim().is_empty())
+                {
+                    RouteTarget::StaticDir(static_dir.trim().to_string())
+                } else if let Some(backend) = &p.backend {
+                    let resolved = state.resolve_service_target(ns, &backend.service.name)?;
+                    RouteTarget::Service {
+                        target_port: resolved.target_port,
+                        service_label: resolved.service_key,
+                        workload_label: format!(
+                            "{}/{}",
+                            resolved.target_kind, resolved.target_workload
+                        ),
+                        desired_replicas: resolved.desired_replicas,
+                    }
+                } else {
+                    bail!(
+                        "Ingress '{}/{}' path '{}' specifies neither backend nor staticDir",
+                        ns,
+                        ing.resource.metadata.name,
+                        norm_path
+                    );
+                };
+
                 entry.push(HostRoute {
                     path: norm_path,
                     path_type: p.path_type.clone(),
-                    target_port: target.target_port,
-                    service_label: target.service_key,
-                    workload_label: format!("{}/{}", target.target_kind, target.target_workload),
-                    desired_replicas: target.desired_replicas,
+                    target,
                 });
             }
         }
@@ -99,13 +134,15 @@ pub fn render_gateway_configs(state: &ClusterState) -> Result<RenderedGateway> {
 
     // 2. Application Ingress domains
     for (host, mut routes) in host_routes {
-        // Exact paths first, then longer prefixes before shorter prefixes ('/' last).
+        // Exact paths first, then longer prefixes before shorter prefixes,
+        // and staticDir rules before fallback service proxy rules.
         routes.sort_by(|a, b| {
             let a_exact = a.path_type == "Exact";
             let b_exact = b.path_type == "Exact";
             b_exact
                 .cmp(&a_exact)
                 .then_with(|| b.path.len().cmp(&a.path.len()))
+                .then_with(|| b.target.is_static().cmp(&a.target.is_static()))
                 .then_with(|| a.path.cmp(&b.path))
         });
 
@@ -113,19 +150,47 @@ pub fn render_gateway_configs(state: &ClusterState) -> Result<RenderedGateway> {
         out.push_str("\tbind 127.0.0.1 ::1\n");
 
         for (idx, route) in routes.iter().enumerate() {
-            let matcher_expr = caddy_path_matcher(&route.path, &route.path_type);
-            match matcher_expr {
-                None => {
-                    out.push_str("\thandle {\n");
-                    render_route_handler(&mut out, idx, route, &console_url)?;
-                    out.push_str("\t}\n");
+            match &route.target {
+                RouteTarget::StaticDir(dir) => {
+                    render_static_route_block(&mut out, idx, route, dir);
                 }
-                Some(expr) => {
-                    let matcher_name = format!("@route_{}", idx);
-                    out.push_str(&format!("\t{} path {}\n", matcher_name, expr));
-                    out.push_str(&format!("\thandle {} {{\n", matcher_name));
-                    render_route_handler(&mut out, idx, route, &console_url)?;
-                    out.push_str("\t}\n");
+                RouteTarget::Service {
+                    target_port,
+                    service_label,
+                    workload_label,
+                    desired_replicas,
+                } => {
+                    let matcher_expr = caddy_path_matcher(&route.path, &route.path_type);
+                    match matcher_expr {
+                        None => {
+                            out.push_str("\thandle {\n");
+                            render_service_route_handler(
+                                &mut out,
+                                idx,
+                                *target_port,
+                                service_label,
+                                workload_label,
+                                *desired_replicas,
+                                &console_url,
+                            )?;
+                            out.push_str("\t}\n");
+                        }
+                        Some(expr) => {
+                            let matcher_name = format!("@route_{}", idx);
+                            out.push_str(&format!("\t{} path {}\n", matcher_name, expr));
+                            out.push_str(&format!("\thandle {} {{\n", matcher_name));
+                            render_service_route_handler(
+                                &mut out,
+                                idx,
+                                *target_port,
+                                service_label,
+                                workload_label,
+                                *desired_replicas,
+                                &console_url,
+                            )?;
+                            out.push_str("\t}\n");
+                        }
+                    }
                 }
             }
         }
@@ -152,7 +217,9 @@ pub fn render_gateway_configs(state: &ClusterState) -> Result<RenderedGateway> {
          #   import ~/.wk3s/gateway/port80-system-caddy.snippet\n\
          http://*.wasi.localhost, http://*.calcit.local {{\n\
          \tbind 127.0.0.1 ::1\n\
-         \treverse_proxy 127.0.0.1:{}\n\
+         \treverse_proxy 127.0.0.1:{} {{\n\
+         \t\tflush_interval -1\n\
+         \t}}\n\
          }}\n",
         state.gateway_port, state.gateway_port
     );
@@ -164,16 +231,48 @@ pub fn render_gateway_configs(state: &ClusterState) -> Result<RenderedGateway> {
     })
 }
 
-fn render_route_handler(
+fn render_static_route_block(out: &mut String, idx: usize, route: &HostRoute, dir: &str) {
+    let escaped_dir = caddy_escape_quoted(dir);
+    if route.path_type == "Exact" {
+        let matcher_name = format!("@route_{}", idx);
+        out.push_str(&format!("\t{} path {}\n", matcher_name, route.path));
+        out.push_str(&format!("\thandle {} {{\n", matcher_name));
+        out.push_str(&format!("\t\troot * \"{}\"\n", escaped_dir));
+        out.push_str("\t\tencode zstd gzip\n");
+        out.push_str("\t\tfile_server\n");
+        out.push_str("\t}\n");
+        return;
+    }
+
+    let trimmed = route.path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        out.push_str("\thandle {\n");
+        out.push_str(&format!("\t\troot * \"{}\"\n", escaped_dir));
+        out.push_str("\t\tencode zstd gzip\n");
+        out.push_str("\t\tfile_server\n");
+        out.push_str("\t}\n");
+    } else {
+        out.push_str(&format!("\thandle_path {}* {{\n", trimmed));
+        out.push_str(&format!("\t\troot * \"{}\"\n", escaped_dir));
+        out.push_str("\t\tencode zstd gzip\n");
+        out.push_str("\t\tfile_server\n");
+        out.push_str("\t}\n");
+    }
+}
+
+fn render_service_route_handler(
     out: &mut String,
     idx: usize,
-    route: &HostRoute,
+    target_port: u16,
+    service_label: &str,
+    workload_label: &str,
+    desired_replicas: u32,
     console_url: &str,
 ) -> Result<()> {
-    if route.desired_replicas > 0 {
+    if desired_replicas > 0 {
         out.push_str(&format!(
-            "\t\treverse_proxy 127.0.0.1:{}\n",
-            route.target_port
+            "\t\treverse_proxy 127.0.0.1:{} {{\n\t\t\tflush_interval -1\n\t\t}}\n",
+            target_port
         ));
         return Ok(());
     }
@@ -182,8 +281,8 @@ fn render_route_handler(
     let stopped_json = serde_json::to_string(&StoppedServiceResponse {
         status: 503,
         error: "service_stopped",
-        service: &route.service_label,
-        workload: &route.workload_label,
+        service: service_label,
+        workload: workload_label,
         message: format!("503 Service Stopped (start it in {})", console_url),
         console_url,
     })?;
@@ -199,8 +298,8 @@ fn render_route_handler(
          <p>目标服务 <code>{}</code>（<code>{}</code>）当前配置为 <code>replicas: 0</code>，未占用后台进程与端口资源。</p>\
          <p>你可以在 wk3s 管理控制台中一键启动该服务：</p>\
          <a class=\"btn\" href=\"{}\">打开 wk3s 管理控制台 ({}) ↗</a></div></body></html>",
-        html_escape(&route.service_label),
-        html_escape(&route.workload_label),
+        html_escape(service_label),
+        html_escape(workload_label),
         html_escape(console_url),
         html_escape(console_url)
     );
@@ -216,6 +315,10 @@ fn render_route_handler(
     out.push_str(&format!("\t\t\trespond `{}` 503\n", stopped_json));
     out.push_str("\t\t}\n");
     Ok(())
+}
+
+fn caddy_escape_quoted(raw: &str) -> String {
+    raw.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 fn html_escape(raw: &str) -> String {
@@ -246,11 +349,16 @@ mod tests {
     use crate::model::{
         ns_key, parse_manifest_str, DeploymentState, IngressState, ManifestResource, ServiceState,
     };
-    use crate::paths::now_rfc3339;
+    use crate::paths::{find_binary, now_rfc3339};
     use std::path::Path;
+    use std::process::Command;
 
     #[test]
-    fn renders_dual_stack_loopback_caddyfile_console_and_stopped_503_routes() {
+    fn renders_dual_stack_loopback_caddyfile_static_dir_sse_flush_and_stopped_503_routes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let assets_dir = tmp.path().join("public-assets");
+        std::fs::create_dir_all(&assets_dir).unwrap();
+
         let yaml = r#"
 apiVersion: apps/v1
 kind: Deployment
@@ -305,6 +413,9 @@ spec:
             backend:
               service:
                 name: demo-web
+          - path: /assets
+            pathType: Prefix
+            staticDir: ./public-assets
           - path: /api
             pathType: Prefix
             backend:
@@ -332,7 +443,7 @@ spec:
               service:
                 name: hello-wasi
 "#;
-        let docs = parse_manifest_str(yaml, Path::new(".")).unwrap();
+        let docs = parse_manifest_str(yaml, tmp.path()).unwrap();
         let mut state = ClusterState::default();
         for doc in docs {
             match doc {
@@ -355,6 +466,9 @@ spec:
                             fingerprint: String::new(),
                             resolved_upstreams: String::new(),
                             restarts: 0,
+                            consecutive_failures: 0,
+                            next_retry_at_ms: None,
+                            last_started_at_ms: None,
                             created_at: now_rfc3339(),
                             updated_at: now_rfc3339(),
                             applied_from_path: None,
@@ -409,21 +523,42 @@ spec:
         assert!(rendered.caddyfile.contains("reverse_proxy 127.0.0.1:22080"));
         assert!(rendered
             .caddyfile
-            .contains("http://demo.wasi.localhost:8080 {"));
-        assert!(rendered
-            .caddyfile
-            .contains("http://hello.wasi.localhost:8080 {"));
+            .contains("reverse_proxy 127.0.0.1:30001 {\n\t\t\tflush_interval -1\n\t\t}"));
+        assert!(rendered.caddyfile.contains("handle_path /assets* {"));
+        assert!(rendered.caddyfile.contains("encode zstd gzip"));
+        assert!(rendered.caddyfile.contains("file_server"));
         assert!(rendered.caddyfile.contains("service_stopped"));
         assert!(rendered.caddyfile.contains("503 Service Stopped"));
+
         let pos_exact = rendered.caddyfile.find("@route_0 path /healthz").unwrap();
-        let pos_prefix = rendered
+        let pos_static = rendered.caddyfile.find("handle_path /assets*").unwrap();
+        let pos_api = rendered
             .caddyfile
-            .find("@route_1 path /api /api/*")
+            .find("@route_2 path /api /api/*")
             .unwrap();
-        let pos_root = rendered.caddyfile[pos_prefix..]
-            .find("\thandle {\n")
-            .unwrap()
-            + pos_prefix;
-        assert!(pos_exact < pos_prefix && pos_prefix < pos_root);
+        let pos_root = rendered.caddyfile[pos_api..].find("\thandle {\n").unwrap() + pos_api;
+        assert!(pos_exact < pos_static && pos_static < pos_api && pos_api < pos_root);
+
+        // Validate against real `caddy validate` when caddy is installed on the machine
+        if let Ok(caddy_bin) = find_binary("caddy", "WK3S_CADDY_BIN") {
+            let cf_path = tmp.path().join("Caddyfile");
+            std::fs::write(&cf_path, &rendered.caddyfile).unwrap();
+            let out = Command::new(caddy_bin)
+                .args([
+                    "validate",
+                    "--config",
+                    Path::new(&cf_path).to_string_lossy().as_ref(),
+                    "--adapter",
+                    "caddyfile",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "caddy validate failed:\n{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }

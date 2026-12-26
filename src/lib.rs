@@ -5,6 +5,8 @@ pub mod cron;
 pub mod daemon;
 pub mod http_client;
 pub mod ipc;
+pub mod k8s_export;
+pub mod launchd;
 pub mod model;
 pub mod paths;
 pub mod sync;

@@ -123,6 +123,8 @@ struct SecretDoc<'a> {
     metadata: &'a ObjectMeta,
     #[serde(rename = "type")]
     secret_type: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    env_file: Option<&'a str>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     string_data: BTreeMap<String, String>,
 }
@@ -200,7 +202,8 @@ pub fn render_resources_to_yaml(resources: &[ManifestResource]) -> Result<String
                 kind: "Secret",
                 metadata: &sec.metadata,
                 secret_type: sec.secret_type.as_deref().unwrap_or("Opaque"),
-                string_data: sec.merged_data(),
+                env_file: sec.env_file.as_deref(),
+                string_data: sec.inline_data(),
             })?,
             ManifestResource::StatefulSet(sts) => {
                 let mut spec = sts.spec.clone();
@@ -932,6 +935,14 @@ fn diff_single_resource_live_vs_file(
             if l.spec.build_command != f.spec.build_command {
                 diffs.push(format!("Deployment/{}: buildCommand 已变更", name));
             }
+            if l.spec.snapshot_path != f.spec.snapshot_path
+                || l.spec.host_command != f.spec.host_command
+            {
+                diffs.push(format!(
+                    "Deployment/{}: realtime snapshotPath/hostCommand 已变更",
+                    name
+                ));
+            }
             if l.spec.env != f.spec.env || l.spec.env_from != f.spec.env_from {
                 diffs.push(format!("Deployment/{}: 环境变量 env/envFrom 已变更", name));
             }
@@ -960,6 +971,16 @@ fn diff_single_resource_live_vs_file(
             }
             if l.spec.unionid != f.spec.unionid {
                 diffs.push(format!("StatefulSet/{}: unionid 存储配置已变更", name));
+            }
+            if l.spec.wasm != f.spec.wasm
+                || l.spec.snapshot_path != f.spec.snapshot_path
+                || l.spec.host_command != f.spec.host_command
+                || l.spec.upstreams != f.spec.upstreams
+            {
+                diffs.push(format!(
+                    "StatefulSet/{}: wasm/snapshotPath/hostCommand/upstreams 已变更",
+                    name
+                ));
             }
             if l.spec.env != f.spec.env || l.spec.env_from != f.spec.env_from {
                 diffs.push(format!("StatefulSet/{}: 环境变量 env/envFrom 已变更", name));
@@ -1013,8 +1034,11 @@ fn diff_single_resource_live_vs_file(
             }
         }
         (ManifestResource::Secret(l), ManifestResource::Secret(f)) => {
-            if l.merged_data() != f.merged_data() {
-                diffs.push(format!("Secret/{}: 密钥键值已变更", l.metadata.name));
+            if l.env_file != f.env_file || l.inline_data() != f.inline_data() {
+                diffs.push(format!(
+                    "Secret/{}: 密钥键值或 envFile 已变更",
+                    l.metadata.name
+                ));
             }
         }
         _ => {}
@@ -1416,6 +1440,8 @@ fn synthesize_resources_from_spin_toml(
             runtime: "spin".to_string(),
             replicas: Some(0),
             wasm: wasm_path,
+            snapshot_path: None,
+            host_command: None,
             working_dir: Some(project_dir.to_string_lossy().into_owned()),
             build_command: build_cmd,
             env: Vec::new(),
@@ -1458,7 +1484,7 @@ fn synthesize_resources_from_spin_toml(
                     paths: vec![IngressHttpPath {
                         path: "/".to_string(),
                         path_type: "Prefix".to_string(),
-                        backend: IngressBackend {
+                        backend: Some(IngressBackend {
                             service: IngressServiceBackend {
                                 name: slug,
                                 port: Some(IngressServicePort {
@@ -1466,7 +1492,8 @@ fn synthesize_resources_from_spin_toml(
                                     name: None,
                                 }),
                             },
-                        },
+                        }),
+                        static_dir: None,
                     }],
                 },
             }],
@@ -1563,6 +1590,9 @@ spec:
                             fingerprint: String::new(),
                             resolved_upstreams: String::new(),
                             restarts: 0,
+                            consecutive_failures: 0,
+                            next_retry_at_ms: None,
+                            last_started_at_ms: None,
                             created_at: now_rfc3339(),
                             updated_at: now_rfc3339(),
                             applied_from_path: Some(manifest_path.to_string_lossy().into_owned()),
@@ -1715,6 +1745,9 @@ spec:
                             fingerprint: String::new(),
                             resolved_upstreams: String::new(),
                             restarts: 0,
+                            consecutive_failures: 0,
+                            next_retry_at_ms: None,
+                            last_started_at_ms: None,
                             created_at: now_rfc3339(),
                             updated_at: now_rfc3339(),
                             applied_from_path: Some(imported.path.clone()),
@@ -1766,6 +1799,9 @@ spec:
                     fingerprint: String::new(),
                     resolved_upstreams: String::new(),
                     restarts: 0,
+                    consecutive_failures: 0,
+                    next_retry_at_ms: None,
+                    last_started_at_ms: None,
                     created_at: now_rfc3339(),
                     updated_at: now_rfc3339(),
                     applied_from_path: Some("/tmp/external-app.yaml".into()),
@@ -1799,5 +1835,67 @@ spec:
             .discovered_projects
             .iter()
             .any(|p| p.name.contains("archived")));
+    }
+
+    #[test]
+    fn secret_env_file_round_trips_on_export_without_leaking_dotenv_values() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env_path = tmp.path().join("private.env");
+        fs::write(
+            &env_path,
+            "SUPER_SECRET_KEY=never-write-me-to-yaml\nDB_TOKEN=\"db-secret-999\"\n",
+        )
+        .unwrap();
+
+        let yaml = r#"
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sec-test
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: app-sec
+  namespace: sec-test
+envFile: ./private.env
+stringData:
+  PUBLIC_PLACEHOLDER: keep-inline
+"#;
+        let parsed = parse_manifest_str(yaml, tmp.path()).unwrap();
+        let exported_yaml = render_resources_to_yaml(&parsed).unwrap();
+
+        assert!(exported_yaml.contains("envFile:"));
+        assert!(exported_yaml.contains("private.env"));
+        assert!(exported_yaml.contains("PUBLIC_PLACEHOLDER: keep-inline"));
+        assert!(
+            !exported_yaml.contains("never-write-me-to-yaml"),
+            "envFile secret value must NOT leak into exported YAML:\n{}",
+            exported_yaml
+        );
+        assert!(
+            !exported_yaml.contains("db-secret-999"),
+            "envFile secret value must NOT leak into exported YAML:\n{}",
+            exported_yaml
+        );
+
+        // Re-parsing exported YAML must still resolve envFile secrets at runtime
+        let reparsed = parse_manifest_str(&exported_yaml, tmp.path()).unwrap();
+        let ManifestResource::Secret(sec) = &reparsed[1] else {
+            panic!("expected Secret");
+        };
+        let merged = sec.try_merged_data().unwrap();
+        assert_eq!(
+            merged.get("SUPER_SECRET_KEY").map(String::as_str),
+            Some("never-write-me-to-yaml")
+        );
+        assert_eq!(
+            merged.get("DB_TOKEN").map(String::as_str),
+            Some("db-secret-999")
+        );
+        assert_eq!(
+            merged.get("PUBLIC_PLACEHOLDER").map(String::as_str),
+            Some("keep-inline")
+        );
     }
 }

@@ -20,15 +20,16 @@ use crate::cron::CronSchedule;
 use crate::http_client::send_loopback_http;
 use crate::ipc::{ActionReport, DaemonRequest, DaemonResponse};
 use crate::model::{
-    load_manifests_from_path_with_sources, ns_key, render_spin_toml, split_ns_key,
-    validate_ingress, ClusterState, CronJobResource, CronJobState, DeploymentResource,
-    DeploymentState, IngressResource, IngressState, ManifestResource, NamespaceState,
-    ProvenancedResource, ResourceRef, ServiceResource, ServiceState, StatefulSetResource,
-    StatefulSetState, DEFAULT_NAMESPACE,
+    compute_crash_backoff_secs, load_manifests_from_path_with_sources, next_crash_backoff_state,
+    ns_key, render_spin_toml, split_ns_key, validate_ingress, ClusterState, CronJobResource,
+    CronJobState, DeploymentResource, DeploymentState, IngressResource, IngressState,
+    ManifestResource, NamespaceState, ProvenancedResource, ResourceRef, ServiceResource,
+    ServiceState, StatefulSetResource, StatefulSetState, DEFAULT_NAMESPACE,
+    HEALTHY_UPTIME_RESET_MS,
 };
 use crate::paths::{
-    find_binary, now_rfc3339, sha256_bytes, sha256_file, Wk3sPaths, DEFAULT_CONSOLE_HOST,
-    DEFAULT_CONSOLE_PORT,
+    find_binary, now_rfc3339, set_file_mode_0600, sha256_bytes, sha256_file, write_private_file,
+    Wk3sPaths, DEFAULT_CONSOLE_HOST, DEFAULT_CONSOLE_PORT,
 };
 use crate::sync::{
     compute_sync_status, export_all_to_services_dir, export_namespace_to_services_dir,
@@ -40,10 +41,14 @@ const DEPLOYMENT_PORT_END: u16 = 30999;
 const STATEFULSET_PORT_START: u16 = 31000;
 const STATEFULSET_PORT_END: u16 = 31999;
 
+pub const MAX_LOG_FILE_BYTES: u64 = 20 * 1024 * 1024;
+pub const MAX_PRE_MIGRATE_BACKUPS: usize = 5;
+
 pub struct DaemonController {
     pub paths: Wk3sPaths,
     pub state: ClusterState,
     children: HashMap<u32, Child>,
+    supervisor_ticks: u64,
 }
 
 impl DaemonController {
@@ -95,6 +100,7 @@ impl DaemonController {
             paths,
             state,
             children: HashMap::new(),
+            supervisor_ticks: 0,
         };
         controller.save_state()?;
         Ok(controller)
@@ -118,9 +124,7 @@ impl DaemonController {
 
     pub fn save_state(&self) -> Result<()> {
         let json = serde_json::to_string_pretty(&self.state)?;
-        let tmp = self.paths.state_path().with_extension("json.tmp");
-        fs::write(&tmp, json)?;
-        fs::rename(&tmp, self.paths.state_path())?;
+        write_private_file(&self.paths.state_path(), json.as_bytes())?;
         Ok(())
     }
 
@@ -182,8 +186,23 @@ impl DaemonController {
         range_start: u16,
         range_end: u16,
     ) -> Result<u16> {
+        self.allocate_port_excluding(existing_port, own_pid, None, range_start, range_end)
+    }
+
+    fn allocate_port_excluding(
+        &mut self,
+        existing_port: Option<u16>,
+        own_pid: Option<u32>,
+        exclude_port: Option<u16>,
+        range_start: u16,
+        range_end: u16,
+    ) -> Result<u16> {
         if let Some(port) = existing_port {
-            if port >= range_start && port <= range_end && port != self.state.console_port {
+            if Some(port) != exclude_port
+                && port >= range_start
+                && port <= range_end
+                && port != self.state.console_port
+            {
                 let own_alive = own_pid.map(|p| self.is_pid_alive(p)).unwrap_or(false);
                 if own_alive || port_is_free(port) {
                     return Ok(port);
@@ -193,7 +212,7 @@ impl DaemonController {
 
         let used = self.state.used_ports();
         for candidate in range_start..=range_end {
-            if used.contains(&candidate) {
+            if Some(candidate) == exclude_port || used.contains(&candidate) {
                 continue;
             }
             if port_is_free(candidate) {
@@ -220,6 +239,8 @@ impl DaemonController {
                         .reconcile_single_statefulset(
                             existing.resource,
                             existing.applied_from_path,
+                            false,
+                            true,
                             true,
                         )
                         .await
@@ -244,6 +265,7 @@ impl DaemonController {
                             existing.resource,
                             existing.applied_from_path,
                             false,
+                            true,
                             true,
                         )
                         .await
@@ -480,11 +502,17 @@ impl DaemonController {
                         status: "Pending".to_string(),
                         fingerprint: String::new(),
                         restarts: 0,
+                        consecutive_failures: 0,
+                        next_retry_at_ms: None,
+                        last_started_at_ms: None,
                         created_at: now.clone(),
                         updated_at: now,
                         applied_from_path: src.clone(),
                     },
                 );
+            } else if let Some(entry) = self.state.stateful_sets.get_mut(&key) {
+                entry.consecutive_failures = 0;
+                entry.next_retry_at_ms = None;
             }
         }
 
@@ -507,11 +535,17 @@ impl DaemonController {
                         fingerprint: String::new(),
                         resolved_upstreams: String::new(),
                         restarts: 0,
+                        consecutive_failures: 0,
+                        next_retry_at_ms: None,
+                        last_started_at_ms: None,
                         created_at: now.clone(),
                         updated_at: now,
                         applied_from_path: src.clone(),
                     },
                 );
+            } else if let Some(entry) = self.state.deployments.get_mut(&key) {
+                entry.consecutive_failures = 0;
+                entry.next_retry_at_ms = None;
             }
         }
 
@@ -550,7 +584,9 @@ impl DaemonController {
         // Phase 3: Reconcile StatefulSets first
         for (sts, src) in incoming_sts {
             let name = sts.metadata.name.clone();
-            let action = self.reconcile_single_statefulset(sts, src, restart).await?;
+            let action = self
+                .reconcile_single_statefulset(sts, src, build, restart, true)
+                .await?;
             lines.push(format!("statefulset.apps/{} {}", name, action));
         }
 
@@ -560,7 +596,7 @@ impl DaemonController {
         for (dep, src) in incoming_deps {
             let name = dep.metadata.name.clone();
             let action = self
-                .reconcile_single_deployment(dep, src, build, restart)
+                .reconcile_single_deployment(dep, src, build, restart, true)
                 .await?;
             lines.push(format!("deployment.apps/{} {}", name, action));
         }
@@ -663,10 +699,20 @@ impl DaemonController {
                 .get(&key)
                 .cloned()
                 .with_context(|| format!("StatefulSet '{}' not found", key))?;
+            if let Some(entry) = self.state.stateful_sets.get_mut(&key) {
+                entry.consecutive_failures = 0;
+                entry.next_retry_at_ms = None;
+            }
             let mut updated_res = existing.resource;
             updated_res.spec.replicas = Some(replicas);
             let act = self
-                .reconcile_single_statefulset(updated_res, existing.applied_from_path, false)
+                .reconcile_single_statefulset(
+                    updated_res,
+                    existing.applied_from_path,
+                    false,
+                    false,
+                    true,
+                )
                 .await?;
             lines.push(format!(
                 "statefulset.apps/{} scaled to replicas={} ({})",
@@ -679,6 +725,10 @@ impl DaemonController {
                 .get(&key)
                 .cloned()
                 .with_context(|| format!("Deployment '{}' not found", key))?;
+            if let Some(entry) = self.state.deployments.get_mut(&key) {
+                entry.consecutive_failures = 0;
+                entry.next_retry_at_ms = None;
+            }
 
             // If scaling a Deployment to 1, ensure any StatefulSet upstream in the same namespace is also started!
             if replicas == 1 {
@@ -687,6 +737,10 @@ impl DaemonController {
                         if target.target_kind == "StatefulSet" && target.desired_replicas == 0 {
                             let sts_key = ns_key(namespace, &target.target_workload);
                             if let Some(sts_st) = self.state.stateful_sets.get(&sts_key).cloned() {
+                                if let Some(entry) = self.state.stateful_sets.get_mut(&sts_key) {
+                                    entry.consecutive_failures = 0;
+                                    entry.next_retry_at_ms = None;
+                                }
                                 let mut sts_res = sts_st.resource;
                                 sts_res.spec.replicas = Some(1);
                                 let _ = self
@@ -694,6 +748,8 @@ impl DaemonController {
                                         sts_res,
                                         sts_st.applied_from_path,
                                         false,
+                                        false,
+                                        true,
                                     )
                                     .await?;
                                 lines.push(format!(
@@ -709,7 +765,13 @@ impl DaemonController {
             let mut updated_res = existing.resource;
             updated_res.spec.replicas = Some(replicas);
             let act = self
-                .reconcile_single_deployment(updated_res, existing.applied_from_path, false, false)
+                .reconcile_single_deployment(
+                    updated_res,
+                    existing.applied_from_path,
+                    false,
+                    false,
+                    true,
+                )
                 .await?;
             lines.push(format!(
                 "deployment.apps/{} scaled to replicas={} ({})",
@@ -747,12 +809,16 @@ impl DaemonController {
                 .get(&key)
                 .cloned()
                 .with_context(|| format!("StatefulSet '{}' not found", key))?;
+            if let Some(entry) = self.state.stateful_sets.get_mut(&key) {
+                entry.consecutive_failures = 0;
+                entry.next_retry_at_ms = None;
+            }
             let mut res = existing.resource;
             if res.spec.effective_replicas() == 0 {
                 res.spec.replicas = Some(1);
             }
             let act = self
-                .reconcile_single_statefulset(res, existing.applied_from_path, true)
+                .reconcile_single_statefulset(res, existing.applied_from_path, build, true, true)
                 .await?;
             lines.push(format!("statefulset.apps/{} restarted ({})", name, act));
         } else {
@@ -762,12 +828,16 @@ impl DaemonController {
                 .get(&key)
                 .cloned()
                 .with_context(|| format!("Deployment '{}' not found", key))?;
+            if let Some(entry) = self.state.deployments.get_mut(&key) {
+                entry.consecutive_failures = 0;
+                entry.next_retry_at_ms = None;
+            }
             let mut res = existing.resource;
             if res.spec.effective_replicas() == 0 && !build {
                 res.spec.replicas = Some(1);
             }
             let act = self
-                .reconcile_single_deployment(res, existing.applied_from_path, build, true)
+                .reconcile_single_deployment(res, existing.applied_from_path, build, true, true)
                 .await?;
             lines.push(format!(
                 "deployment.apps/{} {} ({})",
@@ -1040,7 +1110,7 @@ impl DaemonController {
                 if let Ok(entries) = fs::read_dir(&comp_dir) {
                     for entry in entries.flatten() {
                         let p = entry.path();
-                        if p.is_file() {
+                        if p.is_file() && !is_rotated_archive_file(&p) {
                             let sub = read_tail_lines(&p, tail);
                             if !sub.trim().is_empty() {
                                 if !out.is_empty() {
@@ -1093,11 +1163,44 @@ impl DaemonController {
         &mut self,
         sts: StatefulSetResource,
         source_path: Option<String>,
+        force_build: bool,
         force_restart: bool,
+        clear_backoff: bool,
     ) -> Result<&'static str> {
         let ns = sts.metadata.effective_namespace().to_string();
         let name = sts.metadata.name.clone();
         let key = ns_key(&ns, &name);
+        let desired = sts.spec.effective_replicas();
+
+        if sts.spec.runtime == "calcit-realtime" {
+            if let Some(wasm_raw) = &sts.spec.wasm {
+                let wasm_path = Path::new(wasm_raw);
+                if (force_build || (desired > 0 && !wasm_path.exists()))
+                    && sts.spec.build_command.is_some()
+                {
+                    let build_cmd = sts.spec.build_command.as_deref().unwrap();
+                    let work_dir = sts.spec.working_dir.as_deref().unwrap_or(".");
+                    let out = Command::new("sh")
+                        .args(["-c", build_cmd])
+                        .current_dir(work_dir)
+                        .output()
+                        .with_context(|| {
+                            format!(
+                                "failed to run buildCommand '{}' in '{}'",
+                                build_cmd, work_dir
+                            )
+                        })?;
+                    if !out.status.success() {
+                        bail!(
+                            "buildCommand failed for StatefulSet '{}':\n{}{}",
+                            key,
+                            String::from_utf8_lossy(&out.stdout),
+                            String::from_utf8_lossy(&out.stderr)
+                        );
+                    }
+                }
+            }
+        }
 
         let prev = self.state.stateful_sets.get(&key).cloned();
         let was_created = prev
@@ -1119,8 +1222,13 @@ impl DaemonController {
             .map(|p| p.created_at.clone())
             .unwrap_or_else(now_rfc3339);
         let restarts = prev.as_ref().map(|p| p.restarts).unwrap_or(0);
+        let retained_failures = if clear_backoff {
+            0
+        } else {
+            prev.as_ref().map(|p| p.consecutive_failures).unwrap_or(0)
+        };
 
-        if sts.spec.effective_replicas() == 0 {
+        if desired == 0 {
             if let Some(old_pid) = prev_pid {
                 self.stop_pid(old_pid, &format!("StatefulSet/{}", key));
             }
@@ -1133,6 +1241,9 @@ impl DaemonController {
                     status: "Stopped".to_string(),
                     fingerprint: "replicas=0".to_string(),
                     restarts,
+                    consecutive_failures: 0,
+                    next_retry_at_ms: None,
+                    last_started_at_ms: None,
                     created_at,
                     updated_at: now_rfc3339(),
                     applied_from_path,
@@ -1150,9 +1261,36 @@ impl DaemonController {
         let mut env_map = self
             .state
             .resolve_env(&ns, &sts.spec.env_from, &sts.spec.env)?;
+        if !sts.spec.upstreams.is_empty() {
+            let (upstreams_env, _) =
+                self.state
+                    .resolve_deployment_upstreams(&ns, &sts.spec.upstreams, &[])?;
+            if !upstreams_env.is_empty() {
+                env_map.insert("CALCIT_HTTP_UPSTREAMS".to_string(), upstreams_env);
+            }
+        }
         env_map.insert("PORT".to_string(), port.to_string());
 
-        let fp_payload = serde_json::to_vec(&(&sts.spec, port, &env_map))?;
+        let rt_wasm_sha = if sts.spec.runtime == "calcit-realtime" {
+            let wasm_str = sts
+                .spec
+                .wasm
+                .as_deref()
+                .context("StatefulSet calcit-realtime missing spec.wasm")?;
+            let wp = Path::new(wasm_str);
+            if !wp.exists() {
+                bail!(
+                    "StatefulSet '{}' wasm component '{}' does not exist",
+                    key,
+                    wasm_str
+                );
+            }
+            sha256_file(wp)?
+        } else {
+            String::new()
+        };
+
+        let fp_payload = serde_json::to_vec(&(&sts.spec, &rt_wasm_sha, port, &env_map))?;
         let fingerprint = sha256_bytes(&fp_payload);
 
         let prev_alive = prev_pid.map(|p| self.is_pid_alive(p)).unwrap_or(false);
@@ -1170,6 +1308,10 @@ impl DaemonController {
             if let Some(entry) = self.state.stateful_sets.get_mut(&key) {
                 entry.resource = sts;
                 entry.applied_from_path = applied_from_path;
+                if clear_backoff {
+                    entry.consecutive_failures = 0;
+                    entry.next_retry_at_ms = None;
+                }
             }
             return Ok("unchanged");
         }
@@ -1189,11 +1331,25 @@ impl DaemonController {
                 .unionid
                 .as_ref()
                 .context("StatefulSet missing spec.unionid")?;
-            if let Some(parent) = Path::new(&u.db_path).parent() {
+            let db_file_path = Path::new(&u.db_path);
+            if let Some(parent) = db_file_path.parent() {
                 fs::create_dir_all(parent)?;
             }
 
             if let Some(mig_dir) = &u.migrations_dir {
+                // Automatic pre-migration backup when an existing .redb database is present
+                if db_file_path.exists() {
+                    if let Ok(Some(backup_path)) =
+                        backup_redb_file(db_file_path, "pre-migrate", Some(MAX_PRE_MIGRATE_BACKUPS))
+                    {
+                        eprintln!(
+                            "[wk3s-daemon] backed up {} -> {} prior to migration",
+                            db_file_path.display(),
+                            backup_path.display()
+                        );
+                    }
+                }
+
                 let mut mig_cmd = Command::new(&unionid_bin);
                 mig_cmd.args(["migration", "apply", "--db", &u.db_path, "--dir", mig_dir]);
                 if let Some(q_dir) = &u.queries_dir {
@@ -1252,6 +1408,22 @@ impl DaemonController {
             let pid = child.id();
             self.children.insert(pid, child);
             pid
+        } else if sts.spec.runtime == "calcit-realtime" {
+            let wasm_str = sts
+                .spec
+                .wasm
+                .as_deref()
+                .context("StatefulSet calcit-realtime missing spec.wasm")?;
+            self.spawn_calcit_realtime_process(RealtimeSpawnSpec {
+                label: &format!("StatefulSet/{}", key),
+                port,
+                wasm_path: wasm_str,
+                snapshot_path: sts.spec.snapshot_path.as_deref(),
+                host_command: sts.spec.host_command.as_deref(),
+                working_dir: sts.spec.working_dir.as_deref(),
+                base_env: &env_map,
+                log_path: &log_path,
+            })?
         } else {
             let exec = sts
                 .spec
@@ -1327,6 +1499,9 @@ impl DaemonController {
                 status: "Running".to_string(),
                 fingerprint,
                 restarts,
+                consecutive_failures: retained_failures,
+                next_retry_at_ms: None,
+                last_started_at_ms: Some(Utc::now().timestamp_millis()),
                 created_at,
                 updated_at: now_rfc3339(),
                 applied_from_path,
@@ -1388,12 +1563,187 @@ impl DaemonController {
         Ok(())
     }
 
+    fn spawn_calcit_realtime_process(&mut self, spec: RealtimeSpawnSpec<'_>) -> Result<u32> {
+        let mut rt_env = spec.base_env.clone();
+        rt_env.insert("PORT".to_string(), spec.port.to_string());
+        rt_env.insert(
+            "WASI_COMPONENT_PATH".to_string(),
+            spec.wasm_path.to_string(),
+        );
+        if let Some(snap) = spec.snapshot_path.filter(|s| !s.trim().is_empty()) {
+            if let Some(parent) = Path::new(snap).parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            rt_env.insert("REALTIME_SNAPSHOT_PATH".to_string(), snap.to_string());
+        }
+
+        let log_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(spec.log_path)?;
+        let log_err = log_file.try_clone()?;
+
+        let mut cmd = if let Some(custom_host) = spec.host_command.filter(|s| !s.trim().is_empty())
+        {
+            let rendered = custom_host.replace("{PORT}", &spec.port.to_string());
+            let mut c = Command::new("sh");
+            c.args(["-c", &rendered]);
+            c
+        } else {
+            let wss_bin = find_binary("calcit-wss", "WK3S_CALCIT_WSS_BIN")?;
+            Command::new(wss_bin)
+        };
+
+        if let Some(wd) = spec.working_dir {
+            cmd.current_dir(wd);
+        }
+        cmd.envs(&rt_env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(log_err))
+            .process_group(0);
+
+        let child = cmd.spawn().with_context(|| {
+            format!("failed to spawn calcit-realtime host for '{}'", spec.label)
+        })?;
+        let pid = child.id();
+        self.children.insert(pid, child);
+        Ok(pid)
+    }
+
+    fn spawn_deployment_child(
+        &mut self,
+        dep: &DeploymentResource,
+        port: u16,
+        allowed_outbound_hosts: &[String],
+        env_map: &BTreeMap<String, String>,
+    ) -> Result<u32> {
+        let ns = dep.metadata.effective_namespace();
+        let name = &dep.metadata.name;
+        let key = ns_key(ns, name);
+        let deploy_dir = self.paths.deployment_dir(ns, name);
+        let state_dir = self.paths.deployment_state_dir(ns, name);
+        let logs_dir = self.paths.deployment_logs_dir(ns, name);
+        fs::create_dir_all(&deploy_dir)?;
+        fs::create_dir_all(&state_dir)?;
+        fs::create_dir_all(&logs_dir)?;
+
+        let log_path = self.paths.deployment_log_file(ns, name);
+
+        if dep.spec.runtime == "calcit-realtime" {
+            return self.spawn_calcit_realtime_process(RealtimeSpawnSpec {
+                label: &format!("Deployment/{}", key),
+                port,
+                wasm_path: &dep.spec.wasm,
+                snapshot_path: dep.spec.snapshot_path.as_deref(),
+                host_command: dep.spec.host_command.as_deref(),
+                working_dir: dep.spec.working_dir.as_deref(),
+                base_env: env_map,
+                log_path: &log_path,
+            });
+        }
+
+        let log_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)?;
+        let log_err = log_file.try_clone()?;
+
+        if dep.spec.runtime == "spin" {
+            let spin_bin = find_binary("spin", "WK3S_SPIN_BIN")?;
+            let spin_toml_path = self.paths.deployment_spin_toml(ns, name);
+            let spin_toml_content =
+                render_spin_toml(ns, name, &dep.spec.wasm, allowed_outbound_hosts, env_map);
+            write_private_file(&spin_toml_path, spin_toml_content.as_bytes())?;
+
+            let mut cmd = Command::new(&spin_bin);
+            cmd.args([
+                "up",
+                "--from",
+                &spin_toml_path.to_string_lossy(),
+                "--listen",
+                &format!("127.0.0.1:{}", port),
+                "--state-dir",
+                &state_dir.to_string_lossy(),
+                "--log-dir",
+                &logs_dir.to_string_lossy(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(log_err))
+            .process_group(0);
+
+            let child = cmd
+                .spawn()
+                .with_context(|| format!("failed to spawn 'spin up' for '{}'", key))?;
+            let pid = child.id();
+            self.children.insert(pid, child);
+            Ok(pid)
+        } else {
+            let wasmtime_bin = find_binary("wasmtime", "WK3S_WASMTIME_BIN")?;
+            let mut cmd = Command::new(&wasmtime_bin);
+            cmd.args(["serve", "-Scli=y", "--addr", &format!("127.0.0.1:{}", port)]);
+            for (k, v) in env_map {
+                cmd.arg("--env").arg(format!("{}={}", k, v));
+            }
+            cmd.arg(&dep.spec.wasm)
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(log_file))
+                .stderr(Stdio::from(log_err))
+                .process_group(0);
+
+            let child = cmd
+                .spawn()
+                .with_context(|| format!("failed to spawn 'wasmtime serve' for '{}'", key))?;
+            let pid = child.id();
+            self.children.insert(pid, child);
+            Ok(pid)
+        }
+    }
+
+    async fn wait_for_deployment_ready(
+        &mut self,
+        dep: &DeploymentResource,
+        key: &str,
+        pid: u32,
+        port: u16,
+        log_path: &Path,
+    ) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut last_err = String::new();
+        while Instant::now() < deadline {
+            if !self.is_pid_alive(pid) {
+                let tail = read_tail_lines(log_path, 35);
+                bail!("Deployment '{}' exited prematurely:\n{}", key, tail);
+            }
+            match self.probe_deployment_ready(dep, port).await {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    last_err = e.to_string();
+                    tokio::time::sleep(Duration::from_millis(90)).await;
+                }
+            }
+        }
+        self.stop_pid(pid, &format!("Deployment/{}", key));
+        let tail = read_tail_lines(log_path, 35);
+        bail!(
+            "Deployment '{}' failed readiness probe on 127.0.0.1:{} ({})\nLogs:\n{}",
+            key,
+            port,
+            last_err,
+            tail
+        )
+    }
+
     async fn reconcile_single_deployment(
         &mut self,
         dep: DeploymentResource,
         source_path: Option<String>,
         force_build: bool,
         force_restart: bool,
+        clear_backoff: bool,
     ) -> Result<&'static str> {
         let ns = dep.metadata.effective_namespace().to_string();
         let name = dep.metadata.name.clone();
@@ -1434,17 +1784,16 @@ impl DaemonController {
         let prev_port = prev.as_ref().map(|p| p.port);
         let applied_from_path =
             source_path.or_else(|| prev.as_ref().and_then(|p| p.applied_from_path.clone()));
-        let port = self.allocate_port(
-            prev_port,
-            prev_pid,
-            DEPLOYMENT_PORT_START,
-            DEPLOYMENT_PORT_END,
-        )?;
         let created_at = prev
             .as_ref()
             .map(|p| p.created_at.clone())
             .unwrap_or_else(now_rfc3339);
         let restarts = prev.as_ref().map(|p| p.restarts).unwrap_or(0);
+        let retained_failures = if clear_backoff {
+            0
+        } else {
+            prev.as_ref().map(|p| p.consecutive_failures).unwrap_or(0)
+        };
 
         let (upstreams_env, allowed_outbound_hosts) = self.state.resolve_deployment_upstreams(
             &ns,
@@ -1453,6 +1802,12 @@ impl DaemonController {
         )?;
 
         if desired == 0 {
+            let port = self.allocate_port(
+                prev_port,
+                prev_pid,
+                DEPLOYMENT_PORT_START,
+                DEPLOYMENT_PORT_END,
+            )?;
             if let Some(old_pid) = prev_pid {
                 self.stop_pid(old_pid, &format!("Deployment/{}", key));
             }
@@ -1472,6 +1827,9 @@ impl DaemonController {
                     fingerprint: "replicas=0".to_string(),
                     resolved_upstreams: upstreams_env,
                     restarts,
+                    consecutive_failures: 0,
+                    next_retry_at_ms: None,
+                    last_started_at_ms: None,
                     created_at,
                     updated_at: now_rfc3339(),
                     applied_from_path,
@@ -1507,7 +1865,8 @@ impl DaemonController {
             &dep.spec.runtime,
             &dep.spec.wasm,
             &wasm_sha256,
-            port,
+            &dep.spec.snapshot_path,
+            &dep.spec.host_command,
             &env_map,
             &allowed_outbound_hosts,
             &dep.spec.readiness_probe,
@@ -1515,125 +1874,116 @@ impl DaemonController {
         let fingerprint = sha256_bytes(&fp_payload);
 
         let prev_alive = prev_pid.map(|p| self.is_pid_alive(p)).unwrap_or(false);
-        if prev_alive
-            && !force_restart
-            && prev
-                .as_ref()
-                .map(|p| p.fingerprint == fingerprint)
-                .unwrap_or(false)
-            && self.probe_deployment_ready(&dep, port).await.is_ok()
-        {
-            if let Some(entry) = self.state.deployments.get_mut(&key) {
-                entry.resource = dep;
-                entry.applied_from_path = applied_from_path;
+        if prev_alive {
+            let active_port = prev_port.unwrap_or(DEPLOYMENT_PORT_START);
+            if !force_restart
+                && prev
+                    .as_ref()
+                    .map(|p| p.fingerprint == fingerprint)
+                    .unwrap_or(false)
+                && self.probe_deployment_ready(&dep, active_port).await.is_ok()
+            {
+                if let Some(entry) = self.state.deployments.get_mut(&key) {
+                    entry.resource = dep;
+                    entry.applied_from_path = applied_from_path;
+                    if clear_backoff {
+                        entry.consecutive_failures = 0;
+                        entry.next_retry_at_ms = None;
+                    }
+                }
+                return Ok("unchanged");
             }
-            return Ok("unchanged");
+
+            // Zero-Downtime Blue/Green Reload:
+            // Spawn candidate on a fresh port != old_port, verify readiness, cut over Caddy,
+            // drain in-flight requests for 150ms, then terminate old_pid.
+            let old_pid = prev_pid.unwrap();
+            let old_port = active_port;
+            let new_port = self.allocate_port_excluding(
+                None,
+                None,
+                Some(old_port),
+                DEPLOYMENT_PORT_START,
+                DEPLOYMENT_PORT_END,
+            )?;
+            let spin_toml_path = self.paths.deployment_spin_toml(&ns, &name);
+            let prev_spin_toml = fs::read(&spin_toml_path).ok();
+
+            let new_pid = match self.spawn_deployment_child(
+                &dep,
+                new_port,
+                &allowed_outbound_hosts,
+                &env_map,
+            ) {
+                Ok(pid) => pid,
+                Err(err) => {
+                    if let Some(orig) = prev_spin_toml {
+                        let _ = write_private_file(&spin_toml_path, &orig);
+                    }
+                    return Err(err);
+                }
+            };
+
+            let log_path = self.paths.deployment_log_file(&ns, &name);
+            if let Err(probe_err) = self
+                .wait_for_deployment_ready(&dep, &key, new_pid, new_port, &log_path)
+                .await
+            {
+                if let Some(orig) = prev_spin_toml {
+                    let _ = write_private_file(&spin_toml_path, &orig);
+                }
+                bail!(
+                    "blue/green reload candidate failed while keeping previous instance running (pid={}, port=127.0.0.1:{}): {:#}",
+                    old_pid,
+                    old_port,
+                    probe_err
+                );
+            }
+
+            self.state.deployments.insert(
+                key.clone(),
+                DeploymentState {
+                    resource: dep,
+                    port: new_port,
+                    pid: Some(new_pid),
+                    status: "Running".to_string(),
+                    wasm_sha256,
+                    fingerprint,
+                    resolved_upstreams: upstreams_env,
+                    restarts,
+                    consecutive_failures: retained_failures,
+                    next_retry_at_ms: None,
+                    last_started_at_ms: Some(Utc::now().timestamp_millis()),
+                    created_at,
+                    updated_at: now_rfc3339(),
+                    applied_from_path,
+                },
+            );
+
+            self.refresh_all_service_bindings();
+            if self.state.caddy_pid.is_some() {
+                self.reconcile_caddy_gateway(false).await?;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            self.stop_pid(
+                old_pid,
+                &format!("Deployment/{} (draining old blue/green pid)", key),
+            );
+
+            return Ok("configured (blue/green)");
         }
 
+        // Cold start / resume path (`prev_alive == false`)
+        let port =
+            self.allocate_port(prev_port, None, DEPLOYMENT_PORT_START, DEPLOYMENT_PORT_END)?;
         if let Some(old_pid) = prev_pid {
             self.stop_pid(old_pid, &format!("Deployment/{}", key));
         }
 
-        let deploy_dir = self.paths.deployment_dir(&ns, &name);
-        let state_dir = self.paths.deployment_state_dir(&ns, &name);
-        let logs_dir = self.paths.deployment_logs_dir(&ns, &name);
-        fs::create_dir_all(&deploy_dir)?;
-        fs::create_dir_all(&state_dir)?;
-        fs::create_dir_all(&logs_dir)?;
-
+        let pid = self.spawn_deployment_child(&dep, port, &allowed_outbound_hosts, &env_map)?;
         let log_path = self.paths.deployment_log_file(&ns, &name);
-        let log_file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)?;
-        let log_err = log_file.try_clone()?;
-
-        let pid = if dep.spec.runtime == "spin" {
-            let spin_bin = find_binary("spin", "WK3S_SPIN_BIN")?;
-            let spin_toml_path = self.paths.deployment_spin_toml(&ns, &name);
-            let spin_toml_content = render_spin_toml(
-                &ns,
-                &name,
-                &dep.spec.wasm,
-                &allowed_outbound_hosts,
-                &env_map,
-            );
-            fs::write(&spin_toml_path, spin_toml_content)?;
-
-            let mut cmd = Command::new(&spin_bin);
-            cmd.args([
-                "up",
-                "--from",
-                &spin_toml_path.to_string_lossy(),
-                "--listen",
-                &format!("127.0.0.1:{}", port),
-                "--state-dir",
-                &state_dir.to_string_lossy(),
-                "--log-dir",
-                &logs_dir.to_string_lossy(),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log_file))
-            .stderr(Stdio::from(log_err))
-            .process_group(0);
-
-            let child = cmd
-                .spawn()
-                .with_context(|| format!("failed to spawn 'spin up' for '{}'", key))?;
-            let pid = child.id();
-            self.children.insert(pid, child);
-            pid
-        } else {
-            let wasmtime_bin = find_binary("wasmtime", "WK3S_WASMTIME_BIN")?;
-            let mut cmd = Command::new(&wasmtime_bin);
-            cmd.args(["serve", "-Scli=y", "--addr", &format!("127.0.0.1:{}", port)]);
-            for (k, v) in &env_map {
-                cmd.arg("--env").arg(format!("{}={}", k, v));
-            }
-            cmd.arg(&dep.spec.wasm)
-                .stdin(Stdio::null())
-                .stdout(Stdio::from(log_file))
-                .stderr(Stdio::from(log_err))
-                .process_group(0);
-
-            let child = cmd
-                .spawn()
-                .with_context(|| format!("failed to spawn 'wasmtime serve' for '{}'", key))?;
-            let pid = child.id();
-            self.children.insert(pid, child);
-            pid
-        };
-
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let mut last_err = String::new();
-        let mut ready = false;
-        while Instant::now() < deadline {
-            if !self.is_pid_alive(pid) {
-                let tail = read_tail_lines(&log_path, 35);
-                bail!("Deployment '{}' exited prematurely:\n{}", key, tail);
-            }
-            match self.probe_deployment_ready(&dep, port).await {
-                Ok(()) => {
-                    ready = true;
-                    break;
-                }
-                Err(e) => {
-                    last_err = e.to_string();
-                    tokio::time::sleep(Duration::from_millis(90)).await;
-                }
-            }
-        }
-        if !ready {
-            self.stop_pid(pid, &format!("Deployment/{}", key));
-            let tail = read_tail_lines(&log_path, 35);
-            bail!(
-                "Deployment '{}' failed readiness probe on 127.0.0.1:{} ({})\nLogs:\n{}",
-                key,
-                port,
-                last_err,
-                tail
-            );
-        }
+        self.wait_for_deployment_ready(&dep, &key, pid, port, &log_path)
+            .await?;
 
         self.state.deployments.insert(
             key,
@@ -1646,6 +1996,9 @@ impl DaemonController {
                 fingerprint,
                 resolved_upstreams: upstreams_env,
                 restarts,
+                consecutive_failures: retained_failures,
+                next_retry_at_ms: None,
+                last_started_at_ms: Some(Utc::now().timestamp_millis()),
                 created_at,
                 updated_at: now_rfc3339(),
                 applied_from_path,
@@ -1869,8 +2222,48 @@ impl DaemonController {
         Ok(ActionReport { lines })
     }
 
+    pub fn rotate_logs_if_needed(&self) {
+        let mut candidates = vec![self.paths.daemon_log_path(), self.paths.caddy_log_path()];
+
+        for k in self.state.stateful_sets.keys() {
+            let (ns, name) = split_ns_key(k);
+            candidates.push(self.paths.statefulset_log_file(ns, name));
+        }
+        for k in self.state.deployments.keys() {
+            let (ns, name) = split_ns_key(k);
+            candidates.push(self.paths.deployment_log_file(ns, name));
+            let comp_dir = self.paths.deployment_logs_dir(ns, name);
+            if comp_dir.is_dir() {
+                if let Ok(entries) = fs::read_dir(&comp_dir) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.is_file() && !is_rotated_archive_file(&p) {
+                            candidates.push(p);
+                        }
+                    }
+                }
+            }
+        }
+
+        for log_path in candidates {
+            if let Err(err) = rotate_single_log_if_needed(&log_path, MAX_LOG_FILE_BYTES) {
+                eprintln!(
+                    "[wk3s-daemon] log rotation warning for {}: {:#}",
+                    log_path.display(),
+                    err
+                );
+            }
+        }
+    }
+
     pub async fn tick_supervisor(&mut self) {
+        if self.supervisor_ticks.is_multiple_of(15) {
+            self.rotate_logs_if_needed();
+        }
+        self.supervisor_ticks = self.supervisor_ticks.wrapping_add(1);
+
         let mut dirty = false;
+        let now_ms = Utc::now().timestamp_millis();
 
         // 1. Supervise Caddy gateway
         if let Some(cpid) = self.state.caddy_pid {
@@ -1884,70 +2277,167 @@ impl DaemonController {
             }
         }
 
-        // 2. Supervise StatefulSets (only those with replicas > 0)
+        // 2. Supervise StatefulSets (only those with replicas > 0) with CrashLoopBackOff
         let sts_keys: Vec<String> = self.state.stateful_sets.keys().cloned().collect();
         for key in sts_keys {
-            if let Some(sts_state) = self.state.stateful_sets.get(&key).cloned() {
-                if sts_state.resource.spec.effective_replicas() == 0 {
-                    continue;
-                }
-                if let Some(pid) = sts_state.pid {
-                    if !self.is_pid_alive(pid) {
-                        eprintln!(
-                            "[wk3s-daemon] StatefulSet {} (pid={}) exited unexpectedly; restarting",
-                            key, pid
+            let Some(sts_state) = self.state.stateful_sets.get(&key).cloned() else {
+                continue;
+            };
+            if sts_state.resource.spec.effective_replicas() == 0 {
+                continue;
+            }
+
+            if let Some(pid) = sts_state.pid {
+                if !self.is_pid_alive(pid) {
+                    if let Some(entry) = self.state.stateful_sets.get_mut(&key) {
+                        let (failures, delay_secs) = apply_unexpected_exit_backoff(
+                            &mut entry.status,
+                            &mut entry.pid,
+                            &mut entry.restarts,
+                            &mut entry.consecutive_failures,
+                            &mut entry.next_retry_at_ms,
+                            &mut entry.last_started_at_ms,
+                            now_ms,
                         );
-                        if let Some(entry) = self.state.stateful_sets.get_mut(&key) {
-                            entry.pid = None;
-                            entry.status = "CrashLoopBackOff".to_string();
-                            entry.restarts += 1;
-                        }
-                        if let Err(e) = self
-                            .reconcile_single_statefulset(
-                                sts_state.resource,
-                                sts_state.applied_from_path,
-                                true,
-                            )
-                            .await
-                        {
-                            eprintln!("[wk3s-daemon] restart failed for {}: {:#}", key, e);
-                        }
+                        eprintln!(
+                            "[wk3s-daemon] StatefulSet {} (pid={}) exited unexpectedly; CrashLoopBackOff #{} (retry in {}s)",
+                            key, pid, failures, delay_secs
+                        );
                         dirty = true;
+                    }
+                } else if sts_state.consecutive_failures > 0
+                    && sts_state
+                        .last_started_at_ms
+                        .map(|started| now_ms - started >= HEALTHY_UPTIME_RESET_MS)
+                        .unwrap_or(false)
+                {
+                    if let Some(entry) = self.state.stateful_sets.get_mut(&key) {
+                        entry.consecutive_failures = 0;
+                        dirty = true;
+                    }
+                }
+            } else if sts_state.status == "CrashLoopBackOff" || sts_state.next_retry_at_ms.is_some()
+            {
+                let due_ms = sts_state.next_retry_at_ms.unwrap_or(0);
+                if now_ms >= due_ms {
+                    match self
+                        .reconcile_single_statefulset(
+                            sts_state.resource,
+                            sts_state.applied_from_path,
+                            false,
+                            true,
+                            false,
+                        )
+                        .await
+                    {
+                        Ok(_) => {
+                            self.refresh_all_service_bindings();
+                            if self.state.caddy_pid.is_some() {
+                                let _ = self.reconcile_caddy_gateway(false).await;
+                            }
+                            dirty = true;
+                        }
+                        Err(e) => {
+                            let retry_now = Utc::now().timestamp_millis();
+                            if let Some(entry) = self.state.stateful_sets.get_mut(&key) {
+                                let next_failures = entry.consecutive_failures.saturating_add(1);
+                                let delay_secs = compute_crash_backoff_secs(next_failures);
+                                entry.pid = None;
+                                entry.status = "CrashLoopBackOff".to_string();
+                                entry.consecutive_failures = next_failures;
+                                entry.next_retry_at_ms =
+                                    Some(retry_now + (delay_secs as i64) * 1000);
+                                entry.last_started_at_ms = None;
+                                eprintln!(
+                                    "[wk3s-daemon] StatefulSet {} retry #{} failed (next retry in {}s): {:#}",
+                                    key, next_failures, delay_secs, e
+                                );
+                            }
+                            dirty = true;
+                        }
                     }
                 }
             }
         }
 
-        // 3. Supervise Deployments (only those with replicas > 0)
+        // 3. Supervise Deployments (only those with replicas > 0) with CrashLoopBackOff
         let dep_keys: Vec<String> = self.state.deployments.keys().cloned().collect();
         for key in dep_keys {
-            if let Some(dep_state) = self.state.deployments.get(&key).cloned() {
-                if dep_state.resource.spec.effective_replicas() == 0 {
-                    continue;
-                }
-                if let Some(pid) = dep_state.pid {
-                    if !self.is_pid_alive(pid) {
-                        eprintln!(
-                            "[wk3s-daemon] Deployment {} (pid={}) exited unexpectedly; restarting",
-                            key, pid
+            let Some(dep_state) = self.state.deployments.get(&key).cloned() else {
+                continue;
+            };
+            if dep_state.resource.spec.effective_replicas() == 0 {
+                continue;
+            }
+
+            if let Some(pid) = dep_state.pid {
+                if !self.is_pid_alive(pid) {
+                    if let Some(entry) = self.state.deployments.get_mut(&key) {
+                        let (failures, delay_secs) = apply_unexpected_exit_backoff(
+                            &mut entry.status,
+                            &mut entry.pid,
+                            &mut entry.restarts,
+                            &mut entry.consecutive_failures,
+                            &mut entry.next_retry_at_ms,
+                            &mut entry.last_started_at_ms,
+                            now_ms,
                         );
-                        if let Some(entry) = self.state.deployments.get_mut(&key) {
-                            entry.pid = None;
-                            entry.status = "CrashLoopBackOff".to_string();
-                            entry.restarts += 1;
-                        }
-                        if let Err(e) = self
-                            .reconcile_single_deployment(
-                                dep_state.resource,
-                                dep_state.applied_from_path,
-                                false,
-                                true,
-                            )
-                            .await
-                        {
-                            eprintln!("[wk3s-daemon] restart failed for {}: {:#}", key, e);
-                        }
+                        eprintln!(
+                            "[wk3s-daemon] Deployment {} (pid={}) exited unexpectedly; CrashLoopBackOff #{} (retry in {}s)",
+                            key, pid, failures, delay_secs
+                        );
                         dirty = true;
+                    }
+                } else if dep_state.consecutive_failures > 0
+                    && dep_state
+                        .last_started_at_ms
+                        .map(|started| now_ms - started >= HEALTHY_UPTIME_RESET_MS)
+                        .unwrap_or(false)
+                {
+                    if let Some(entry) = self.state.deployments.get_mut(&key) {
+                        entry.consecutive_failures = 0;
+                        dirty = true;
+                    }
+                }
+            } else if dep_state.status == "CrashLoopBackOff" || dep_state.next_retry_at_ms.is_some()
+            {
+                let due_ms = dep_state.next_retry_at_ms.unwrap_or(0);
+                if now_ms >= due_ms {
+                    match self
+                        .reconcile_single_deployment(
+                            dep_state.resource,
+                            dep_state.applied_from_path,
+                            false,
+                            true,
+                            false,
+                        )
+                        .await
+                    {
+                        Ok(_) => {
+                            self.refresh_all_service_bindings();
+                            if self.state.caddy_pid.is_some() {
+                                let _ = self.reconcile_caddy_gateway(false).await;
+                            }
+                            dirty = true;
+                        }
+                        Err(e) => {
+                            let retry_now = Utc::now().timestamp_millis();
+                            if let Some(entry) = self.state.deployments.get_mut(&key) {
+                                let next_failures = entry.consecutive_failures.saturating_add(1);
+                                let delay_secs = compute_crash_backoff_secs(next_failures);
+                                entry.pid = None;
+                                entry.status = "CrashLoopBackOff".to_string();
+                                entry.consecutive_failures = next_failures;
+                                entry.next_retry_at_ms =
+                                    Some(retry_now + (delay_secs as i64) * 1000);
+                                entry.last_started_at_ms = None;
+                                eprintln!(
+                                    "[wk3s-daemon] Deployment {} retry #{} failed (next retry in {}s): {:#}",
+                                    key, next_failures, delay_secs, e
+                                );
+                            }
+                            dirty = true;
+                        }
                     }
                 }
             }
@@ -2037,14 +2527,28 @@ impl DaemonController {
     }
 
     pub fn refresh_live_statuses(&mut self) {
+        let now_ms = Utc::now().timestamp_millis();
+
         let sts_keys: Vec<String> = self.state.stateful_sets.keys().cloned().collect();
         for key in sts_keys {
             let pid_opt = self.state.stateful_sets.get(&key).and_then(|s| s.pid);
             let alive = pid_opt.map(|p| self.is_pid_alive(p)).unwrap_or(false);
             if let Some(entry) = self.state.stateful_sets.get_mut(&key) {
-                if !alive && entry.status == "Running" {
-                    entry.status = "Stopped".to_string();
-                    entry.pid = None;
+                if pid_opt.is_some() && !alive {
+                    if entry.resource.spec.effective_replicas() > 0 {
+                        let _ = apply_unexpected_exit_backoff(
+                            &mut entry.status,
+                            &mut entry.pid,
+                            &mut entry.restarts,
+                            &mut entry.consecutive_failures,
+                            &mut entry.next_retry_at_ms,
+                            &mut entry.last_started_at_ms,
+                            now_ms,
+                        );
+                    } else {
+                        entry.status = "Stopped".to_string();
+                        entry.pid = None;
+                    }
                 }
             }
         }
@@ -2054,9 +2558,21 @@ impl DaemonController {
             let pid_opt = self.state.deployments.get(&key).and_then(|d| d.pid);
             let alive = pid_opt.map(|p| self.is_pid_alive(p)).unwrap_or(false);
             if let Some(entry) = self.state.deployments.get_mut(&key) {
-                if !alive && entry.status == "Running" {
-                    entry.status = "Stopped".to_string();
-                    entry.pid = None;
+                if pid_opt.is_some() && !alive {
+                    if entry.resource.spec.effective_replicas() > 0 {
+                        let _ = apply_unexpected_exit_backoff(
+                            &mut entry.status,
+                            &mut entry.pid,
+                            &mut entry.restarts,
+                            &mut entry.consecutive_failures,
+                            &mut entry.next_retry_at_ms,
+                            &mut entry.last_started_at_ms,
+                            now_ms,
+                        );
+                    } else {
+                        entry.status = "Stopped".to_string();
+                        entry.pid = None;
+                    }
                 }
             }
         }
@@ -2081,6 +2597,9 @@ impl DaemonController {
             if let Some(entry) = self.state.deployments.get_mut(&key) {
                 entry.pid = None;
                 entry.status = "Stopped".to_string();
+                entry.consecutive_failures = 0;
+                entry.next_retry_at_ms = None;
+                entry.last_started_at_ms = None;
             }
         }
 
@@ -2094,6 +2613,9 @@ impl DaemonController {
             if let Some(entry) = self.state.stateful_sets.get_mut(&key) {
                 entry.pid = None;
                 entry.status = "Stopped".to_string();
+                entry.consecutive_failures = 0;
+                entry.next_retry_at_ms = None;
+                entry.last_started_at_ms = None;
             }
         }
 
@@ -2107,8 +2629,152 @@ impl DaemonController {
     }
 }
 
+struct RealtimeSpawnSpec<'a> {
+    label: &'a str,
+    port: u16,
+    wasm_path: &'a str,
+    snapshot_path: Option<&'a str>,
+    host_command: Option<&'a str>,
+    working_dir: Option<&'a str>,
+    base_env: &'a BTreeMap<String, String>,
+    log_path: &'a Path,
+}
+
 fn port_is_free(port: u16) -> bool {
     TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+
+fn apply_unexpected_exit_backoff(
+    status: &mut String,
+    pid: &mut Option<u32>,
+    restarts: &mut u32,
+    consecutive_failures: &mut u32,
+    next_retry_at_ms: &mut Option<i64>,
+    last_started_at_ms: &mut Option<i64>,
+    now_ms: i64,
+) -> (u32, u64) {
+    let ran_ms = last_started_at_ms.map(|started| (now_ms - started).max(0));
+    let (new_failures, delay_secs, retry_at) =
+        next_crash_backoff_state(*consecutive_failures, ran_ms, now_ms);
+    *pid = None;
+    *status = "CrashLoopBackOff".to_string();
+    *restarts = restarts.saturating_add(1);
+    *consecutive_failures = new_failures;
+    *next_retry_at_ms = Some(retry_at);
+    *last_started_at_ms = None;
+    (new_failures, delay_secs)
+}
+
+pub fn is_rotated_archive_file(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    name.ends_with(".1") || name.ends_with(".2") || name.ends_with(".3")
+}
+
+pub fn rotated_log_path(path: &Path, slot: u8) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(format!(".{}", slot));
+    PathBuf::from(os)
+}
+
+/// Rotates `path` when its size exceeds `max_bytes`:
+/// `.log.2 -> .log.3`, `.log.1 -> .log.2`, copy `path -> .log.1`, then truncate `path` in place
+/// so child file descriptors opened with `O_APPEND` continue writing cleanly from offset 0.
+pub fn rotate_single_log_if_needed(path: &Path, max_bytes: u64) -> Result<bool> {
+    let Ok(meta) = fs::metadata(path) else {
+        return Ok(false);
+    };
+    if !meta.is_file() || meta.len() <= max_bytes {
+        return Ok(false);
+    }
+
+    let p1 = rotated_log_path(path, 1);
+    let p2 = rotated_log_path(path, 2);
+    let p3 = rotated_log_path(path, 3);
+
+    if p2.exists() {
+        let _ = fs::rename(&p2, &p3);
+    }
+    if p1.exists() {
+        let _ = fs::rename(&p1, &p2);
+    }
+    fs::copy(path, &p1)
+        .with_context(|| format!("failed copying {} -> {}", path.display(), p1.display()))?;
+    let _ = OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .with_context(|| format!("failed truncating {}", path.display()))?;
+    Ok(true)
+}
+
+/// Copies an existing `.redb` file to `<db_parent>/backups/<db_stem>-<tag>-<timestamp>.<ext>`
+/// and optionally prunes older backups for the same `<db_stem>-<tag>-` prefix beyond `prune_keep`.
+pub fn backup_redb_file(
+    db_path: &Path,
+    tag: &str,
+    prune_keep: Option<usize>,
+) -> Result<Option<PathBuf>> {
+    if !db_path.is_file() {
+        return Ok(None);
+    }
+    let db_parent = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let backups_dir = db_parent.join("backups");
+    fs::create_dir_all(&backups_dir)
+        .with_context(|| format!("failed to create {}", backups_dir.display()))?;
+
+    let stem = db_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("database");
+    let ext = db_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("redb");
+    let ts = Utc::now().format("%Y%m%dT%H%M%S%.6fZ");
+    let backup_name = format!("{}-{}-{}.{}", stem, tag, ts, ext);
+    let backup_path = backups_dir.join(backup_name);
+
+    fs::copy(db_path, &backup_path).with_context(|| {
+        format!(
+            "failed to copy {} -> {}",
+            db_path.display(),
+            backup_path.display()
+        )
+    })?;
+    let _ = set_file_mode_0600(&backup_path);
+
+    if let Some(keep) = prune_keep {
+        let prefix = format!("{}-{}-", stem, tag);
+        let suffix = format!(".{}", ext);
+        if let Ok(entries) = fs::read_dir(&backups_dir) {
+            let mut matched: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|n| n.starts_with(&prefix) && n.ends_with(&suffix))
+                            .unwrap_or(false)
+                })
+                .collect();
+            matched.sort();
+            if matched.len() > keep {
+                let remove_count = matched.len() - keep;
+                for old in matched.into_iter().take(remove_count) {
+                    let _ = fs::remove_file(old);
+                }
+            }
+        }
+    }
+
+    Ok(Some(backup_path))
 }
 
 pub fn read_tail_lines(path: &Path, max_lines: usize) -> String {
@@ -2343,4 +3009,245 @@ async fn write_response(
     writer.write_all(&payload).await?;
     writer.flush().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::parse_manifest_str;
+    use std::io::Write;
+
+    #[test]
+    fn rotates_oversized_logs_with_copy_truncate_preserving_append_fd() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log_path = tmp.path().join("workload.log");
+
+        // Open an O_APPEND writer before rotation to simulate a running child process FD
+        let mut child_fd = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .unwrap();
+
+        child_fd.write_all(&[b'A'; 150]).unwrap();
+        assert!(rotate_single_log_if_needed(&log_path, 100).unwrap());
+        assert_eq!(fs::metadata(&log_path).unwrap().len(), 0);
+        assert_eq!(
+            fs::metadata(rotated_log_path(&log_path, 1)).unwrap().len(),
+            150
+        );
+
+        // Existing child append FD writes cleanly at offset 0 without reopening
+        child_fd.write_all(&[b'B'; 160]).unwrap();
+        assert_eq!(fs::metadata(&log_path).unwrap().len(), 160);
+        assert!(rotate_single_log_if_needed(&log_path, 100).unwrap());
+        assert_eq!(
+            fs::metadata(rotated_log_path(&log_path, 1)).unwrap().len(),
+            160
+        );
+        assert_eq!(
+            fs::metadata(rotated_log_path(&log_path, 2)).unwrap().len(),
+            150
+        );
+    }
+
+    #[test]
+    fn backs_up_redb_and_prunes_beyond_five_most_recent_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let db_path = data_dir.join("sample.redb");
+        fs::write(&db_path, b"redb-v1").unwrap();
+
+        let mut created = Vec::new();
+        for i in 0..7 {
+            fs::write(&db_path, format!("redb-rev-{}", i)).unwrap();
+            let b = backup_redb_file(&db_path, "pre-migrate", Some(5))
+                .unwrap()
+                .unwrap();
+            created.push(b);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let backups_dir = data_dir.join("backups");
+        let mut remaining: Vec<PathBuf> = fs::read_dir(&backups_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        remaining.sort();
+
+        assert_eq!(remaining.len(), 5);
+        assert!(!created[0].exists());
+        assert!(!created[1].exists());
+        assert!(created[6].exists());
+        assert_eq!(fs::read_to_string(&created[6]).unwrap(), "redb-rev-6");
+    }
+
+    #[tokio::test]
+    async fn blue_green_reloads_calcit_realtime_deployment_and_rolls_back_on_bad_candidate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wk3s_home = tmp.path().join("wk3s-home");
+        let app_dir = tmp.path().join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+
+        let wasm_file = app_dir.join("realtime.wasm");
+        fs::write(&wasm_file, b"wasm-rev-1").unwrap();
+
+        let yaml_v1 = r#"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rt-demo
+  namespace: demo
+spec:
+  runtime: calcit-realtime
+  replicas: 1
+  wasm: ./realtime.wasm
+  snapshotPath: ./data/state.edn
+  hostCommand: python3 -m http.server "$PORT" --bind 127.0.0.1
+"#;
+        let docs_v1 = parse_manifest_str(yaml_v1, &app_dir).unwrap();
+        let mut ctrl =
+            DaemonController::load_or_init(Wk3sPaths::from_home(&wk3s_home), Some(18080)).unwrap();
+
+        let ManifestResource::Deployment(dep_v1) = docs_v1[0].clone() else {
+            panic!("expected Deployment");
+        };
+        let act1 = ctrl
+            .reconcile_single_deployment(dep_v1.clone(), None, false, false, true)
+            .await
+            .unwrap();
+        assert_eq!(act1, "created");
+
+        let st1 = ctrl.state.deployments.get("demo/rt-demo").cloned().unwrap();
+        let pid1 = st1.pid.unwrap();
+        let port1 = st1.port;
+        assert!(ctrl.is_pid_alive(pid1));
+
+        // Update wasm artifact -> triggers zero-downtime blue/green reload onto a NEW port
+        fs::write(&wasm_file, b"wasm-rev-2").unwrap();
+        let act2 = ctrl
+            .reconcile_single_deployment(dep_v1, None, false, false, true)
+            .await
+            .unwrap();
+        assert_eq!(act2, "configured (blue/green)");
+
+        let st2 = ctrl.state.deployments.get("demo/rt-demo").cloned().unwrap();
+        let pid2 = st2.pid.unwrap();
+        let port2 = st2.port;
+        assert_ne!(
+            port1, port2,
+            "blue/green reload must allocate a distinct port"
+        );
+        assert_ne!(pid1, pid2);
+        assert!(ctrl.is_pid_alive(pid2));
+        assert!(
+            !ctrl.is_pid_alive(pid1),
+            "old blue/green PID should be drained and stopped"
+        );
+
+        // Broken candidate failing readiness must roll back cleanly WITHOUT killing pid2!
+        let yaml_bad = r#"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rt-demo
+  namespace: demo
+spec:
+  runtime: calcit-realtime
+  replicas: 1
+  wasm: ./realtime.wasm
+  hostCommand: exit 1
+"#;
+        let docs_bad = parse_manifest_str(yaml_bad, &app_dir).unwrap();
+        let ManifestResource::Deployment(dep_bad) = docs_bad[0].clone() else {
+            panic!("expected Deployment");
+        };
+        let res_bad = ctrl
+            .reconcile_single_deployment(dep_bad, None, false, true, true)
+            .await;
+        assert!(res_bad.is_err());
+        assert!(
+            ctrl.is_pid_alive(pid2),
+            "previous healthy instance pid2 must remain alive when candidate fails readiness"
+        );
+        assert_eq!(
+            ctrl.state.deployments.get("demo/rt-demo").unwrap().port,
+            port2
+        );
+
+        ctrl.graceful_cluster_down();
+    }
+
+    #[tokio::test]
+    async fn supervisor_sets_crash_loop_backoff_and_explicit_restart_clears_it_immediately() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wk3s_home = tmp.path().join("wk3s-home");
+        let app_dir = tmp.path().join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(app_dir.join("app.wasm"), b"wasm-v1").unwrap();
+
+        let yaml = r#"
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: crashy-ws
+  namespace: demo
+spec:
+  runtime: calcit-realtime
+  replicas: 1
+  wasm: ./app.wasm
+  snapshotPath: ./data/ws-snapshot.edn
+  hostCommand: python3 -m http.server "$PORT" --bind 127.0.0.1
+"#;
+        let docs = parse_manifest_str(yaml, &app_dir).unwrap();
+        let mut ctrl =
+            DaemonController::load_or_init(Wk3sPaths::from_home(&wk3s_home), Some(18081)).unwrap();
+
+        let ManifestResource::StatefulSet(sts) = docs[0].clone() else {
+            panic!("expected StatefulSet");
+        };
+        ctrl.reconcile_single_statefulset(sts, None, false, false, true)
+            .await
+            .unwrap();
+
+        let pid1 = ctrl.state.stateful_sets["demo/crashy-ws"].pid.unwrap();
+        // Simulate an unexpected crash of the child process
+        ctrl.stop_pid(pid1, "simulate-crash");
+        // Put pid1 back in state so tick_supervisor observes an unexpected dead PID
+        if let Some(entry) = ctrl.state.stateful_sets.get_mut("demo/crashy-ws") {
+            entry.pid = Some(pid1);
+            // Pretend it already had 2 prior rapid crashes so next delay is 4s (won't fire immediately)
+            entry.consecutive_failures = 2;
+        }
+
+        ctrl.tick_supervisor().await;
+        let crashed_state = &ctrl.state.stateful_sets["demo/crashy-ws"];
+        assert_eq!(crashed_state.status, "CrashLoopBackOff");
+        assert!(crashed_state.pid.is_none());
+        assert_eq!(crashed_state.consecutive_failures, 3);
+        assert_eq!(crashed_state.restarts, 1);
+        assert!(crashed_state.next_retry_at_ms.is_some());
+
+        // Another immediate tick before 4s backoff timer expires keeps it in CrashLoopBackOff
+        ctrl.tick_supervisor().await;
+        assert_eq!(
+            ctrl.state.stateful_sets["demo/crashy-ws"].status,
+            "CrashLoopBackOff"
+        );
+        assert!(ctrl.state.stateful_sets["demo/crashy-ws"].pid.is_none());
+
+        // Explicit restart immediately clears CrashLoopBackOff and starts the process right away!
+        ctrl.restart_workload("demo", "StatefulSet", "crashy-ws", false)
+            .await
+            .unwrap();
+        let recovered = &ctrl.state.stateful_sets["demo/crashy-ws"];
+        assert_eq!(recovered.status, "Running");
+        assert!(recovered.pid.is_some());
+        assert_eq!(recovered.consecutive_failures, 0);
+        assert!(recovered.next_retry_at_ms.is_none());
+
+        ctrl.graceful_cluster_down();
+    }
 }

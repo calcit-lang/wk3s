@@ -171,6 +171,8 @@ pub struct SecretResource {
     pub metadata: ObjectMeta,
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
     pub secret_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_file: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub data: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -178,13 +180,116 @@ pub struct SecretResource {
 }
 
 impl SecretResource {
-    pub fn merged_data(&self) -> BTreeMap<String, String> {
+    /// Returns only inline `data` overlaid with `string_data` (excluding `env_file`),
+    /// used when serializing YAML back to disk so `env_file` values are never leaked.
+    pub fn inline_data(&self) -> BTreeMap<String, String> {
         let mut out = self.data.clone();
         for (k, v) in &self.string_data {
             out.insert(k.clone(), v.clone());
         }
         out
     }
+
+    /// Loads `KEY=VALUE` entries from `env_file` (if configured), then overlays `data` and `string_data`.
+    pub fn try_merged_data(&self) -> Result<BTreeMap<String, String>> {
+        let mut out = BTreeMap::new();
+        if let Some(env_path) = self.env_file.as_deref().filter(|s| !s.trim().is_empty()) {
+            let raw = fs::read_to_string(env_path).with_context(|| {
+                format!(
+                    "failed to read Secret '{}/{}' envFile '{}'",
+                    self.metadata.effective_namespace(),
+                    self.metadata.name,
+                    env_path
+                )
+            })?;
+            out.extend(parse_dotenv_str(&raw));
+        }
+        for (k, v) in &self.data {
+            out.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &self.string_data {
+            out.insert(k.clone(), v.clone());
+        }
+        Ok(out)
+    }
+
+    pub fn merged_data(&self) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        if let Some(env_path) = self.env_file.as_deref().filter(|s| !s.trim().is_empty()) {
+            if let Ok(raw) = fs::read_to_string(env_path) {
+                out.extend(parse_dotenv_str(&raw));
+            }
+        }
+        for (k, v) in &self.data {
+            out.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &self.string_data {
+            out.insert(k.clone(), v.clone());
+        }
+        out
+    }
+}
+
+pub fn parse_dotenv_str(raw: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let line = trimmed
+            .strip_prefix("export ")
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        let Some((raw_key, raw_val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let val_trimmed = raw_val.trim();
+        let parsed_val =
+            if val_trimmed.len() >= 2 && val_trimmed.starts_with('"') && val_trimmed.ends_with('"')
+            {
+                unescape_double_quoted(&val_trimmed[1..val_trimmed.len() - 1])
+            } else if val_trimmed.len() >= 2
+                && val_trimmed.starts_with('\'')
+                && val_trimmed.ends_with('\'')
+            {
+                val_trimmed[1..val_trimmed.len() - 1].to_string()
+            } else if let Some((before_comment, _)) = val_trimmed.split_once(" #") {
+                before_comment.trim_end().to_string()
+            } else {
+                val_trimmed.to_string()
+            };
+        map.insert(key.to_string(), parsed_val);
+    }
+    map
+}
+
+fn unescape_double_quoted(inner: &str) -> String {
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -275,11 +380,21 @@ pub struct StatefulSetSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replicas: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wasm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env: Vec<EnvVar>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_from: Vec<EnvFromSource>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upstreams: Vec<UpstreamSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unionid: Option<UnionidSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -321,6 +436,10 @@ pub struct DeploymentSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replicas: Option<u32>,
     pub wasm: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -422,7 +541,10 @@ pub struct IngressHttpPath {
     pub path: String,
     #[serde(default = "default_prefix_path_type")]
     pub path_type: String,
-    pub backend: IngressBackend,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<IngressBackend>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub static_dir: Option<String>,
 }
 
 fn default_slash_path() -> String {
@@ -630,6 +752,12 @@ pub struct StatefulSetState {
     pub status: String,
     pub fingerprint: String,
     pub restarts: u32,
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_retry_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_started_at_ms: Option<i64>,
     pub created_at: String,
     pub updated_at: String,
     #[serde(default)]
@@ -646,10 +774,48 @@ pub struct DeploymentState {
     pub fingerprint: String,
     pub resolved_upstreams: String,
     pub restarts: u32,
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_retry_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_started_at_ms: Option<i64>,
     pub created_at: String,
     pub updated_at: String,
     #[serde(default)]
     pub applied_from_path: Option<String>,
+}
+
+pub const HEALTHY_UPTIME_RESET_MS: i64 = 60_000;
+
+/// Exponential CrashLoopBackOff delay in seconds: `1s, 2s, 4s, 8s, 16s, 32s, 64s, 128s, 256s, 300s`.
+pub fn compute_crash_backoff_secs(consecutive_failures: u32) -> u64 {
+    if consecutive_failures == 0 {
+        return 0;
+    }
+    let exp = (consecutive_failures - 1).min(9);
+    (1u64 << exp).min(300)
+}
+
+/// Computes `(new_consecutive_failures, backoff_delay_secs, next_retry_at_ms)` when a running
+/// child exits unexpectedly. Resets `consecutive_failures` to `1` if the process ran healthily
+/// for at least 60 seconds prior to exiting.
+pub fn next_crash_backoff_state(
+    prev_consecutive_failures: u32,
+    ran_duration_ms: Option<i64>,
+    now_ms: i64,
+) -> (u32, u64, i64) {
+    let new_failures = if ran_duration_ms
+        .map(|d| d >= HEALTHY_UPTIME_RESET_MS)
+        .unwrap_or(false)
+    {
+        1
+    } else {
+        prev_consecutive_failures.saturating_add(1)
+    };
+    let delay_secs = compute_crash_backoff_secs(new_failures);
+    let next_retry_at_ms = now_ms + (delay_secs as i64) * 1000;
+    (new_failures, delay_secs, next_retry_at_ms)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -846,7 +1012,7 @@ impl ClusterState {
                         sec_ref.name, namespace
                     )
                 })?;
-                resolved.extend(sec.merged_data());
+                resolved.extend(sec.try_merged_data()?);
             }
         }
 
@@ -886,7 +1052,7 @@ impl ClusterState {
                 )
             })?;
             return sec
-                .merged_data()
+                .try_merged_data()?
                 .get(&sec_key.key)
                 .cloned()
                 .with_context(|| {
@@ -1287,6 +1453,20 @@ pub fn parse_manifest_str(
                 check_api_version(&header.kind, &header.api_version, &["v1"])?;
                 let mut sec: SecretResource = serde_yaml::from_value(value)?;
                 normalize_metadata_namespace(&mut sec.metadata);
+                if let Some(raw_env_file) = sec.env_file.clone() {
+                    if raw_env_file.trim().is_empty() {
+                        bail!(
+                            "Secret '{}/{}' envFile cannot be empty",
+                            sec.metadata.effective_namespace(),
+                            sec.metadata.name
+                        );
+                    }
+                    sec.env_file = Some(
+                        resolve_manifest_path(manifest_parent_dir, &raw_env_file)?
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
                 ManifestResource::Secret(sec)
             }
             "StatefulSet" => {
@@ -1341,6 +1521,7 @@ pub fn parse_manifest_str(
                 )?;
                 let mut ing: IngressResource = serde_yaml::from_value(value)?;
                 normalize_metadata_namespace(&mut ing.metadata);
+                canonicalize_ingress_paths(&mut ing.spec, manifest_parent_dir)?;
                 validate_ingress(&ing)?;
                 ManifestResource::Ingress(ing)
             }
@@ -1434,6 +1615,50 @@ pub fn validate_ingress(ing: &IngressResource) -> Result<()> {
                     other
                 ),
             }
+            let has_backend = p
+                .backend
+                .as_ref()
+                .map(|b| !b.service.name.trim().is_empty())
+                .unwrap_or(false);
+            let has_static = p
+                .static_dir
+                .as_ref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            if !has_backend && !has_static {
+                bail!(
+                    "Ingress '{}/{}' path '{}' must specify either backend.service.name or staticDir",
+                    ing.metadata.effective_namespace(),
+                    ing.metadata.name,
+                    p.path
+                );
+            }
+            if has_backend && has_static {
+                bail!(
+                    "Ingress '{}/{}' path '{}' cannot specify both backend and staticDir",
+                    ing.metadata.effective_namespace(),
+                    ing.metadata.name,
+                    p.path
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn canonicalize_ingress_paths(spec: &mut IngressSpec, manifest_parent_dir: &Path) -> Result<()> {
+    for rule in &mut spec.rules {
+        for p in &mut rule.http.paths {
+            if let Some(raw_static) = p.static_dir.clone() {
+                if raw_static.trim().is_empty() {
+                    bail!("Ingress staticDir cannot be empty");
+                }
+                p.static_dir = Some(
+                    resolve_manifest_path(manifest_parent_dir, &raw_static)?
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
         }
     }
     Ok(())
@@ -1450,9 +1675,9 @@ fn canonicalize_statefulset_paths(
     spec.working_dir = Some(work_dir.to_string_lossy().into_owned());
 
     let rt = spec.runtime.trim().to_ascii_lowercase();
-    if rt != "unionid" && rt != "exec" {
+    if rt != "unionid" && rt != "exec" && rt != "calcit-realtime" {
         bail!(
-            "unsupported StatefulSet runtime '{}' (expected 'unionid' or 'exec')",
+            "unsupported StatefulSet runtime '{}' (expected 'unionid', 'exec', or 'calcit-realtime')",
             spec.runtime
         );
     }
@@ -1483,6 +1708,31 @@ fn canonicalize_statefulset_paths(
     if spec.runtime == "exec" && spec.exec.is_none() {
         bail!("StatefulSet with runtime: exec requires spec.exec configuration");
     }
+
+    if spec.runtime == "calcit-realtime" {
+        let Some(raw_wasm) = spec.wasm.clone().filter(|s| !s.trim().is_empty()) else {
+            bail!("StatefulSet with runtime: calcit-realtime requires spec.wasm");
+        };
+        spec.wasm = Some(
+            resolve_manifest_path(manifest_parent_dir, &raw_wasm)?
+                .to_string_lossy()
+                .into_owned(),
+        );
+    } else if let Some(raw_wasm) = spec.wasm.clone().filter(|s| !s.trim().is_empty()) {
+        spec.wasm = Some(
+            resolve_manifest_path(manifest_parent_dir, &raw_wasm)?
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+
+    if let Some(raw_snap) = spec.snapshot_path.clone().filter(|s| !s.trim().is_empty()) {
+        spec.snapshot_path = Some(
+            resolve_manifest_path(manifest_parent_dir, &raw_snap)?
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
     Ok(())
 }
 
@@ -1491,9 +1741,9 @@ fn canonicalize_deployment_paths(
     manifest_parent_dir: &Path,
 ) -> Result<()> {
     let rt = spec.runtime.trim().to_ascii_lowercase();
-    if rt != "spin" && rt != "wasmtime" {
+    if rt != "spin" && rt != "wasmtime" && rt != "calcit-realtime" {
         bail!(
-            "unsupported Deployment runtime '{}' (expected 'spin' or 'wasmtime')",
+            "unsupported Deployment runtime '{}' (expected 'spin', 'wasmtime', or 'calcit-realtime')",
             spec.runtime
         );
     }
@@ -1508,6 +1758,14 @@ fn canonicalize_deployment_paths(
     spec.wasm = resolve_manifest_path(manifest_parent_dir, &spec.wasm)?
         .to_string_lossy()
         .into_owned();
+
+    if let Some(raw_snap) = spec.snapshot_path.clone().filter(|s| !s.trim().is_empty()) {
+        spec.snapshot_path = Some(
+            resolve_manifest_path(manifest_parent_dir, &raw_snap)?
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
     Ok(())
 }
 
@@ -1670,6 +1928,9 @@ spec:
                             status: "Running".to_string(),
                             fingerprint: String::new(),
                             restarts: 0,
+                            consecutive_failures: 0,
+                            next_retry_at_ms: None,
+                            last_started_at_ms: None,
                             created_at: now_rfc3339(),
                             updated_at: now_rfc3339(),
                             applied_from_path: None,
@@ -1759,5 +2020,119 @@ spec:
         let fullstack = load_manifest_file(&root.join("examples/fullstack-with-db-and-cron.yaml"))
             .expect("parse examples/fullstack-with-db-and-cron.yaml");
         assert_eq!(fullstack.len(), 9);
+    }
+
+    #[test]
+    fn computes_crash_loop_backoff_timing_and_healthy_reset() {
+        assert_eq!(compute_crash_backoff_secs(0), 0);
+        assert_eq!(compute_crash_backoff_secs(1), 1);
+        assert_eq!(compute_crash_backoff_secs(2), 2);
+        assert_eq!(compute_crash_backoff_secs(3), 4);
+        assert_eq!(compute_crash_backoff_secs(4), 8);
+        assert_eq!(compute_crash_backoff_secs(5), 16);
+        assert_eq!(compute_crash_backoff_secs(6), 32);
+        assert_eq!(compute_crash_backoff_secs(7), 64);
+        assert_eq!(compute_crash_backoff_secs(8), 128);
+        assert_eq!(compute_crash_backoff_secs(9), 256);
+        assert_eq!(compute_crash_backoff_secs(10), 300);
+        assert_eq!(compute_crash_backoff_secs(50), 300);
+
+        let now = 1_700_000_000_000i64;
+        // Rapid crashes (< 60s) escalate consecutive_failures
+        let (f1, d1, next1) = next_crash_backoff_state(0, Some(2_500), now);
+        assert_eq!((f1, d1, next1), (1, 1, now + 1_000));
+        let (f2, d2, next2) = next_crash_backoff_state(f1, Some(5_000), now);
+        assert_eq!((f2, d2, next2), (2, 2, now + 2_000));
+        let (f3, d3, next3) = next_crash_backoff_state(f2, Some(59_999), now);
+        assert_eq!((f3, d3, next3), (3, 4, now + 4_000));
+
+        // Healthy run >= 60s resets consecutive_failures back to 1 (1s delay)
+        let (f_reset, d_reset, next_reset) = next_crash_backoff_state(6, Some(60_000), now);
+        assert_eq!((f_reset, d_reset, next_reset), (1, 1, now + 1_000));
+    }
+
+    #[test]
+    fn loads_secret_env_file_and_overlays_inline_data_and_parses_calcit_realtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let env_path = dir.path().join("local-secrets.env");
+        fs::write(
+            &env_path,
+            "# Local secrets file\n\nAPI_TOKEN=\"tok-from-env-file\"\nSHARED_KEY='env-shared'\nexport PLAIN_VAL=alpha123 # inline comment\n",
+        )
+        .unwrap();
+
+        let yaml = r#"
+apiVersion: v1
+kind: Secret
+metadata:
+  name: rt-secrets
+  namespace: realtime-demo
+envFile: ./local-secrets.env
+stringData:
+  SHARED_KEY: inline-override
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: ws-hub
+  namespace: realtime-demo
+spec:
+  runtime: calcit-realtime
+  replicas: 1
+  wasm: ./build/realtime.wasm
+  snapshotPath: ./data/realtime-snapshot.edn
+  hostCommand: calcit-wss --port {PORT}
+  envFrom:
+    - secretRef:
+        name: rt-secrets
+"#;
+        let docs = parse_manifest_str(yaml, dir.path()).unwrap();
+        assert_eq!(docs.len(), 2);
+
+        let ManifestResource::Secret(sec) = &docs[0] else {
+            panic!("expected Secret");
+        };
+        assert!(sec
+            .env_file
+            .as_ref()
+            .unwrap()
+            .ends_with("local-secrets.env"));
+        // inline_data must NOT contain envFile keys
+        assert_eq!(sec.inline_data().len(), 1);
+        assert_eq!(
+            sec.inline_data().get("SHARED_KEY").map(String::as_str),
+            Some("inline-override")
+        );
+
+        let merged = sec.try_merged_data().unwrap();
+        assert_eq!(
+            merged.get("API_TOKEN").map(String::as_str),
+            Some("tok-from-env-file")
+        );
+        assert_eq!(
+            merged.get("SHARED_KEY").map(String::as_str),
+            Some("inline-override")
+        );
+        assert_eq!(
+            merged.get("PLAIN_VAL").map(String::as_str),
+            Some("alpha123")
+        );
+
+        let ManifestResource::StatefulSet(sts) = &docs[1] else {
+            panic!("expected StatefulSet");
+        };
+        assert_eq!(sts.spec.runtime, "calcit-realtime");
+        assert!(sts
+            .spec
+            .wasm
+            .as_ref()
+            .unwrap()
+            .ends_with("build/realtime.wasm"));
+        assert!(sts
+            .spec
+            .snapshot_path
+            .as_ref()
+            .unwrap()
+            .ends_with("data/realtime-snapshot.edn"));
     }
 }

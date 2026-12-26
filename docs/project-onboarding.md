@@ -314,9 +314,9 @@ spec:
 
 随后在同一命名空间下的 `Deployment.spec.upstreams` 中添加 `{ name: search, service: search-sidecar }`，或从其它命名空间通过 `{ name: search, service: my-app/search-sidecar }` 跨命名空间引用。
 
-### 模板 4：同域名多路径聚合路由
+### 模板 4：同域名静态资源直出（`staticDir`）+ 多路径 API / SSE 路由
 
-同一个本地域名可将 `/api` 与前端静态/SSR 页面分发到不同 `Service`（`wk3s` 会自动按 `Exact` 优先于长 `Prefix` 优先于 `/` 根路径的顺序生成 Caddy 路由）：
+同一个本地域名可将 `/assets` 交由 Caddy `file_server`（带 `zstd` / `gzip` 压缩）零开销直出，同时将 `/api`（含 SSE `text/event-stream` 无缓冲流式输出）与 `/` 页面分发到不同 `Service`：
 
 ```yaml
 apiVersion: networking.k8s.io/v1
@@ -334,6 +334,9 @@ spec:
             backend:
               service:
                 name: portal-api
+          - path: /assets
+            pathType: Prefix
+            staticDir: ../public/assets
           - path: /api
             pathType: Prefix
             backend:
@@ -344,6 +347,61 @@ spec:
             backend:
               service:
                 name: portal-web
+```
+
+### 模板 5：WebSocket 实时协同应用（`runtime: calcit-realtime` + `Secret.envFile`）
+
+当应用使用 `calcit wasi --world realtime` 构建实时状态组件时，可使用 `runtime: calcit-realtime`（Caddy 自动支持 `ws://realtime.wasi.localhost:8080` WebSocket 升级）：
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: realtime-secrets
+  namespace: realtime-app
+# 从本机私有 .env 文件加载密钥；wk3s sync export 写回时仅保留 envFile 路径而不导出密钥明文
+envFile: ../secrets.local.env
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: realtime-hub
+  namespace: realtime-app
+spec:
+  runtime: calcit-realtime
+  replicas: 1
+  workingDir: ..
+  wasm: ../build/realtime.wasm
+  snapshotPath: ../data/realtime-snapshot.edn
+  buildCommand: calcit calcit.cirru wasi --world realtime -o ./build/realtime.wasm
+  envFrom:
+    - secretRef:
+        name: realtime-secrets
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: realtime-hub
+  namespace: realtime-app
+spec:
+  workload: realtime-hub
+  port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: realtime-ingress
+  namespace: realtime-app
+spec:
+  rules:
+    - host: realtime.wasi.localhost
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: realtime-hub
 ```
 
 ---
@@ -361,9 +419,13 @@ spec:
    - 本机接入十几个项目后，可将不常用的服务设为 `replicas: 0`（在 Web 控制台点 **停止**，或执行 `wk3s scale deploy/<name> -n <ns> --replicas 0`）。
    - 停止后不占用宿主机进程，且立即释放 `unionid` `.redb` 独占文件锁；此时浏览器访问该域名会收到带有一键跳转控制台链接的 `503 Service Stopped` 提示页。
    - 再次启动 `Deployment`（`replicas: 1`）时，若其 `upstreams` 依赖同命名空间下处于 `0/0 Stopped` 的 `StatefulSet` 数据库，`wk3s` 会**自动先拉起该 `StatefulSet` 并等待探活通过**，再启动前端 `Deployment`。
-3. **保持运行态与 `~/services` 声明式文件同步**：
+3. **保持运行态与 `~/services` 声明式文件同步，并衔接 Linux `k3s` 生产部署**：
    - Web 控制台左下角默认开启 **操作自动写回配置文件**，界面上的启停、改域名、暂停定时任务都会直接写回 `~/services/manifests/*.yaml`。
    - 随时可通过 `wk3s sync status` 与 `wk3s sync diff` 检查是否存在未收纳的临时命名空间、运行态漂移或上游项目 `k8s/local-cluster.yaml` 新增的环境变量/探针变更。
+   - 需要将同一份 `.wasm` 部署至 Linux 服务器时，执行 `wk3s export-k8s -n <ns> --image-prefix ghcr.io/example/apps -o k3s-prod.yaml`（或在控制台右侧点击 **导出 k8s 清单**），详见 [`docs/linux-k3s-compatibility.md`](linux-k3s-compatibility.md)。
+4. **macOS 登录自动常驻与数据库备份**：
+   - 执行 `wk3s system install` 注册 macOS `LaunchAgent` 登录自动拉起集群；`wk3s system status` 查看运行状态。
+   - `unionid` 数据库在执行迁移前会自动备份至 `<dbParent>/backups/`（保留最近 5 份）；日常亦可随时执行 `wk3s backup -n <ns>` 手动生成快照备份。
 
 ---
 
