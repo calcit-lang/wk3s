@@ -65,6 +65,7 @@ impl Wk3sPaths {
     pub fn ensure_dirs(&self) -> Result<()> {
         fs::create_dir_all(&self.home)
             .with_context(|| format!("failed to create {}", self.home.display()))?;
+        set_dir_mode_0700(&self.home)?;
         fs::create_dir_all(self.gateway_dir())
             .with_context(|| format!("failed to create {}", self.gateway_dir().display()))?;
         fs::create_dir_all(self.namespaces_dir())
@@ -408,5 +409,97 @@ pub fn format_age(rfc3339: &str) -> String {
         }
     } else {
         format!("{}d", secs / 86400)
+    }
+}
+
+pub fn set_dir_mode_0700(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("failed to set 0700 permissions on {}", path.display()))?;
+    }
+    Ok(())
+}
+
+pub fn set_file_mode_0600(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed to set 0600 permissions on {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Atomically writes `bytes` to `path` with strict `0600` Unix file permissions.
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create directory {}", parent.display()))?;
+        }
+    }
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("wk3s-private"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .with_context(|| format!("failed to open temp file {}", tmp_path.display()))?;
+        f.write_all(bytes)
+            .with_context(|| format!("failed to write {}", tmp_path.display()))?;
+        f.sync_all().ok();
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&tmp_path, bytes)
+            .with_context(|| format!("failed to write {}", tmp_path.display()))?;
+    }
+
+    set_file_mode_0600(&tmp_path)?;
+    fs::rename(&tmp_path, path).with_context(|| {
+        format!(
+            "failed to rename {} -> {}",
+            tmp_path.display(),
+            path.display()
+        )
+    })?;
+    set_file_mode_0600(path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn enforces_0700_home_dir_and_0600_private_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wk3s_home = tmp.path().join("dot-wk3s");
+        let paths = Wk3sPaths::from_home(&wk3s_home);
+        paths.ensure_dirs().unwrap();
+
+        let home_mode = fs::metadata(&paths.home).unwrap().permissions().mode() & 0o777;
+        assert_eq!(home_mode, 0o700);
+
+        let state_file = paths.state_path();
+        write_private_file(&state_file, b"{\"secret\":true}").unwrap();
+        let state_mode = fs::metadata(&state_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(state_mode, 0o600);
     }
 }

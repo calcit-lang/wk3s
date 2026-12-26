@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -11,9 +12,12 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Notify};
 
 use crate::daemon::DaemonController;
+use crate::k8s_export::{export_resources_to_k8s_yaml, K8sExportOptions, DEFAULT_K8S_IMAGE_PREFIX};
 use crate::model::{ns_key, split_ns_key, ANNOTATION_ORIGIN_MANIFEST, ANNOTATION_PROJECT_DIR};
 use crate::paths::format_age;
-use crate::sync::{render_namespace_manifest_yaml, scan_namespace_manifest_files};
+use crate::sync::{
+    collect_live_namespace_resources, render_namespace_manifest_yaml, scan_namespace_manifest_files,
+};
 
 const CONSOLE_HTML: &str = include_str!("console_ui.html");
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
@@ -24,6 +28,7 @@ struct ParsedHttpRequest {
     method: String,
     path: String,
     query: BTreeMap<String, String>,
+    headers: BTreeMap<String, String>,
     body: Vec<u8>,
 }
 
@@ -56,11 +61,25 @@ async fn handle_http_client(
         .context("HTTP read timeout")??;
 
     if req.method == "OPTIONS" {
+        if validate_console_csrf_headers(&req.headers).is_err() {
+            return write_error_json(
+                &mut stream,
+                403,
+                "forbidden: cross-origin preflight rejected",
+            )
+            .await;
+        }
         return write_http_response(&mut stream, 204, "No Content", "text/plain", b"").await;
     }
 
     let is_head = req.method == "HEAD";
     let effective_method = if is_head { "GET" } else { req.method.as_str() };
+
+    if effective_method == "POST" && req.path.starts_with("/api/") {
+        if let Err(reason) = validate_console_csrf_headers(&req.headers) {
+            return write_error_json(&mut stream, 403, reason).await;
+        }
+    }
 
     match (effective_method, req.path.as_str()) {
         ("GET", "/") | ("GET", "/index.html") => {
@@ -144,6 +163,52 @@ async fn handle_http_client(
                             "mapped_path": mapped_path,
                             "live_yaml": live_yaml,
                             "disk_yaml": result.1,
+                        }),
+                    )
+                    .await
+                }
+                Err(e) => write_error_json(&mut stream, 404, &format!("{:#}", e)).await,
+            }
+        }
+        ("GET", "/api/export-k8s") => {
+            let ns = req
+                .query
+                .get("namespace")
+                .cloned()
+                .unwrap_or_else(|| "default".to_string());
+            let image_prefix = req
+                .query
+                .get("image_prefix")
+                .cloned()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_K8S_IMAGE_PREFIX.to_string());
+            let exported = {
+                let ctrl = shared.lock().await;
+                let resources = collect_live_namespace_resources(&ctrl.state, &ns);
+                if resources.is_empty() {
+                    Err(anyhow::anyhow!(
+                        "namespace '{}' contains no resources to export",
+                        ns
+                    ))
+                } else {
+                    export_resources_to_k8s_yaml(
+                        &resources,
+                        &K8sExportOptions {
+                            image_prefix: image_prefix.clone(),
+                        },
+                    )
+                }
+            };
+            match exported {
+                Ok(k8s_yaml) => {
+                    write_json_response(
+                        &mut stream,
+                        200,
+                        &json!({
+                            "ok": true,
+                            "namespace": ns,
+                            "image_prefix": image_prefix,
+                            "k8s_yaml": k8s_yaml,
                         }),
                     )
                     .await
@@ -470,16 +535,29 @@ fn build_gateway_status_json(ctrl: &DaemonController) -> Value {
         let ns = ing.resource.metadata.effective_namespace();
         for rule in &ing.resource.spec.rules {
             for p in &rule.http.paths {
-                let target_info = st.resolve_service_target(ns, &p.backend.service.name).ok();
-                routes.push(json!({
-                    "namespace": ns,
-                    "ingress": ing.resource.metadata.name,
-                    "host": rule.host,
-                    "url": format!("http://{}:{}{}", rule.host, st.gateway_port, p.path),
-                    "service": p.backend.service.name,
-                    "target_port": target_info.as_ref().map(|t| t.target_port),
-                    "desired_replicas": target_info.as_ref().map(|t| t.desired_replicas),
-                }));
+                if let Some(static_dir) = &p.static_dir {
+                    routes.push(json!({
+                        "namespace": ns,
+                        "ingress": ing.resource.metadata.name,
+                        "host": rule.host,
+                        "url": format!("http://{}:{}{}", rule.host, st.gateway_port, p.path),
+                        "static_dir": static_dir,
+                        "service": Value::Null,
+                        "target_port": Value::Null,
+                        "desired_replicas": 1,
+                    }));
+                } else if let Some(backend) = &p.backend {
+                    let target_info = st.resolve_service_target(ns, &backend.service.name).ok();
+                    routes.push(json!({
+                        "namespace": ns,
+                        "ingress": ing.resource.metadata.name,
+                        "host": rule.host,
+                        "url": format!("http://{}:{}{}", rule.host, st.gateway_port, p.path),
+                        "service": backend.service.name,
+                        "target_port": target_info.as_ref().map(|t| t.target_port),
+                        "desired_replicas": target_info.as_ref().map(|t| t.desired_replicas),
+                    }));
+                }
             }
         }
     }
@@ -507,26 +585,29 @@ fn build_console_state_json(ctrl: &mut DaemonController) -> Value {
         let ing_name = ing.resource.metadata.name.clone();
         for rule in &ing.resource.spec.rules {
             for p in &rule.http.paths {
-                if let Ok(target) = st.resolve_service_target(&ns, &p.backend.service.name) {
-                    workload_domains
-                        .entry((
-                            ns.clone(),
-                            target.target_kind.clone(),
-                            target.target_workload.clone(),
-                        ))
-                        .or_default()
-                        .push(json!({
-                            "ingress": ing_name,
-                            "host": rule.host,
-                            "path": p.path,
-                            "url": format!("http://{}:{}{}", rule.host, st.gateway_port, p.path),
-                            "service": p.backend.service.name,
-                        }));
+                if let Some(backend) = &p.backend {
+                    if let Ok(target) = st.resolve_service_target(&ns, &backend.service.name) {
+                        workload_domains
+                            .entry((
+                                ns.clone(),
+                                target.target_kind.clone(),
+                                target.target_workload.clone(),
+                            ))
+                            .or_default()
+                            .push(json!({
+                                "ingress": ing_name,
+                                "host": rule.host,
+                                "path": p.path,
+                                "url": format!("http://{}:{}{}", rule.host, st.gateway_port, p.path),
+                                "service": backend.service.name,
+                            }));
+                    }
                 }
             }
         }
     }
 
+    let now_ms = Utc::now().timestamp_millis();
     let mut workloads = Vec::new();
 
     for (k, dep) in &st.deployments {
@@ -566,6 +647,10 @@ fn build_console_state_json(ctrl: &mut DaemonController) -> Value {
             .cloned()
             .unwrap_or_default();
 
+        let retry_in_secs = dep
+            .next_retry_at_ms
+            .map(|due| ((due - now_ms + 999) / 1000).max(0));
+
         workloads.push(json!({
             "key": k,
             "namespace": ns,
@@ -580,10 +665,14 @@ fn build_console_state_json(ctrl: &mut DaemonController) -> Value {
             "endpoint": format!("127.0.0.1:{}", dep.port),
             "wasm": dep.resource.spec.wasm,
             "wasm_sha256": dep.wasm_sha256,
+            "snapshot_path": dep.resource.spec.snapshot_path,
             "has_build_command": dep.resource.spec.build_command.is_some(),
             "build_command": dep.resource.spec.build_command,
             "upstreams": dep.resolved_upstreams,
             "restarts": dep.restarts,
+            "consecutive_failures": dep.consecutive_failures,
+            "next_retry_at_ms": dep.next_retry_at_ms,
+            "retry_in_secs": retry_in_secs,
             "age": format_age(&dep.created_at),
             "domains": domains,
             "mapped_file": mapped_file,
@@ -620,6 +709,10 @@ fn build_console_state_json(ctrl: &mut DaemonController) -> Value {
             .cloned()
             .unwrap_or_default();
 
+        let retry_in_secs = sts
+            .next_retry_at_ms
+            .map(|due| ((due - now_ms + 999) / 1000).max(0));
+
         workloads.push(json!({
             "key": k,
             "namespace": ns,
@@ -633,8 +726,13 @@ fn build_console_state_json(ctrl: &mut DaemonController) -> Value {
             "port": sts.port,
             "endpoint": format!("127.0.0.1:{}", sts.port),
             "db_path": db_path,
-            "has_build_command": false,
+            "wasm": sts.resource.spec.wasm,
+            "snapshot_path": sts.resource.spec.snapshot_path,
+            "has_build_command": sts.resource.spec.build_command.is_some(),
             "restarts": sts.restarts,
+            "consecutive_failures": sts.consecutive_failures,
+            "next_retry_at_ms": sts.next_retry_at_ms,
+            "retry_in_secs": retry_in_secs,
             "age": format_age(&sts.created_at),
             "domains": domains,
             "mapped_file": mapped_file,
@@ -742,11 +840,15 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest> 
     let raw_target = parts.next().context("missing HTTP target")?.to_string();
 
     let mut content_length: usize = 0;
+    let mut headers = BTreeMap::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().unwrap_or(0);
+            let name = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if name == "content-length" {
+                content_length = val.parse().unwrap_or(0);
             }
+            headers.insert(name, val);
         }
     }
     if content_length > MAX_HTTP_BODY_BYTES {
@@ -775,8 +877,122 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest> 
         method,
         path,
         query,
+        headers,
         body,
     })
+}
+
+/// Validates `Host` and `Origin` headers on state-mutating `POST /api/*` requests to defeat
+/// cross-site CSRF and DNS-rebinding attacks from external websites.
+/// Only loopback (`127.0.0.1`, `[::1]`) and `localhost` / `*.localhost` authorities are permitted.
+pub fn validate_console_csrf_headers(
+    headers: &BTreeMap<String, String>,
+) -> std::result::Result<(), &'static str> {
+    let Some(host) = headers.get("host") else {
+        return Err("forbidden: missing Host header");
+    };
+    if !is_allowed_local_authority(host) {
+        return Err("forbidden: untrusted Host header");
+    }
+
+    if let Some(origin) = headers.get("origin") {
+        if !is_allowed_local_origin(origin) {
+            return Err("forbidden: cross-origin request rejected");
+        }
+    } else {
+        if let Some(fetch_site) = headers.get("sec-fetch-site") {
+            if fetch_site.trim().eq_ignore_ascii_case("cross-site") {
+                return Err("forbidden: cross-site request rejected");
+            }
+        }
+        if let Some(referer) = headers.get("referer") {
+            if !is_allowed_local_referer(referer) {
+                return Err("forbidden: cross-origin Referer rejected");
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub fn is_allowed_local_origin(origin_raw: &str) -> bool {
+    let trimmed = origin_raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let rest = if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+    // Origin header must strictly be `<scheme>://<host>[:<port>]` without path, query, or userinfo
+    if rest.contains('/') || rest.contains('?') || rest.contains('#') || rest.contains('@') {
+        return false;
+    }
+    is_allowed_local_authority(rest)
+}
+
+fn is_allowed_local_referer(referer_raw: &str) -> bool {
+    let trimmed = referer_raw.trim();
+    let rest = if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !authority.contains('@') && is_allowed_local_authority(authority)
+}
+
+pub fn is_allowed_local_authority(authority_raw: &str) -> bool {
+    let trimmed = authority_raw.trim();
+    if trimmed.is_empty() || trimmed.contains('@') || trimmed.contains('/') || trimmed.contains(' ')
+    {
+        return false;
+    }
+
+    if let Some(after_open) = trimmed.strip_prefix('[') {
+        let Some((ipv6_host, tail)) = after_open.split_once(']') else {
+            return false;
+        };
+        if ipv6_host != "::1" {
+            return false;
+        }
+        if tail.is_empty() {
+            return true;
+        }
+        if let Some(port_str) = tail.strip_prefix(':') {
+            return port_str.parse::<u16>().is_ok();
+        }
+        return false;
+    }
+
+    let (host_part, port_opt) = match trimmed.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (trimmed, None),
+    };
+    if let Some(p) = port_opt {
+        if p.is_empty() || p.parse::<u16>().is_err() {
+            return false;
+        }
+    }
+
+    let host_lower = host_part.to_ascii_lowercase();
+    if host_lower == "127.0.0.1" || host_lower == "localhost" {
+        return true;
+    }
+    if let Some(prefix) = host_lower.strip_suffix(".localhost") {
+        return !prefix.is_empty()
+            && !prefix.starts_with('.')
+            && !prefix.ends_with('.')
+            && prefix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
+    }
+    false
 }
 
 fn parse_query_params(raw: &str) -> BTreeMap<String, String> {
@@ -821,6 +1037,7 @@ async fn write_json_response(stream: &mut TcpStream, status: u16, val: &Value) -
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         _ => "Error",
     };
@@ -878,4 +1095,103 @@ async fn write_http_response_ext(
     }
     stream.flush().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http_client::send_loopback_http;
+    use crate::paths::Wk3sPaths;
+
+    #[test]
+    fn validates_loopback_and_localhost_origins_and_rejects_external_csrf() {
+        let mut h = BTreeMap::new();
+        h.insert("host".into(), "console.wasi.localhost:8080".into());
+        h.insert("origin".into(), "http://console.wasi.localhost:8080".into());
+        assert!(validate_console_csrf_headers(&h).is_ok());
+
+        for valid_origin in [
+            "http://127.0.0.1:22080",
+            "http://[::1]:8080",
+            "http://localhost:8080",
+            "http://demo.wasi.localhost:8080",
+            "http://localhost",
+        ] {
+            h.insert("origin".into(), valid_origin.into());
+            assert!(
+                validate_console_csrf_headers(&h).is_ok(),
+                "expected valid local origin {}",
+                valid_origin
+            );
+        }
+
+        for bad_origin in [
+            "https://evil.example.com",
+            "http://attacker.com:8080",
+            "http://localhost.attacker.com",
+            "http://fake-localhost:8080",
+            "http://localhost@evil.com",
+            "null",
+        ] {
+            h.insert("origin".into(), bad_origin.into());
+            assert!(
+                validate_console_csrf_headers(&h).is_err(),
+                "expected external origin {} to be rejected",
+                bad_origin
+            );
+        }
+
+        // DNS rebinding via untrusted Host header must also be rejected even without Origin
+        h.remove("origin");
+        h.insert("host".into(), "rebind.attacker.com:22080".into());
+        assert!(validate_console_csrf_headers(&h).is_err());
+    }
+
+    #[tokio::test]
+    async fn console_http_server_rejects_cross_origin_post_with_403_forbidden() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctrl = DaemonController::load_or_init(
+            Wk3sPaths::from_home(tmp.path().join("wk3s")),
+            Some(18080),
+        )
+        .unwrap();
+        let shared = Arc::new(Mutex::new(ctrl));
+        let notify = Arc::new(Notify::new());
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        spawn_console_http_server(listener, shared, notify);
+
+        // Cross-origin POST from external site -> 403 Forbidden
+        let blocked = send_loopback_http(
+            port,
+            "POST",
+            "/api/sync/writeback",
+            &[
+                ("Origin".to_string(), "https://evil.example.com".to_string()),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ],
+            Some(b"{}"),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(blocked.status, 403);
+        assert!(blocked.body.contains("forbidden"));
+
+        // Same-origin loopback POST -> 200 OK
+        let allowed = send_loopback_http(
+            port,
+            "POST",
+            "/api/sync/writeback",
+            &[
+                ("Origin".to_string(), format!("http://127.0.0.1:{}", port)),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ],
+            Some(b"{}"),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(allowed.status, 200);
+    }
 }
