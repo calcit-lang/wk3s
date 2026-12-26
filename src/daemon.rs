@@ -49,6 +49,7 @@ pub struct DaemonController {
     pub state: ClusterState,
     children: HashMap<u32, Child>,
     supervisor_ticks: u64,
+    gateway_managed: bool,
 }
 
 impl DaemonController {
@@ -101,6 +102,7 @@ impl DaemonController {
             state,
             children: HashMap::new(),
             supervisor_ticks: 0,
+            gateway_managed: false,
         };
         controller.save_state()?;
         Ok(controller)
@@ -227,6 +229,7 @@ impl DaemonController {
     }
 
     pub async fn bootstrap_on_startup(&mut self) -> Result<()> {
+        self.gateway_managed = true;
         self.reconcile_caddy_gateway(true).await?;
 
         let sts_keys: Vec<String> = self.state.stateful_sets.keys().cloned().collect();
@@ -780,7 +783,9 @@ impl DaemonController {
         }
 
         self.refresh_all_service_bindings();
-        self.reconcile_caddy_gateway(false).await?;
+        if self.gateway_managed || self.state.caddy_pid.is_some() {
+            self.reconcile_caddy_gateway(false).await?;
+        }
 
         if auto_sync {
             let sdir = self.services_dir();
@@ -852,7 +857,9 @@ impl DaemonController {
         }
 
         self.refresh_all_service_bindings();
-        self.reconcile_caddy_gateway(false).await?;
+        if self.gateway_managed || self.state.caddy_pid.is_some() {
+            self.reconcile_caddy_gateway(false).await?;
+        }
         self.save_state()?;
         Ok(ActionReport { lines })
     }
