@@ -4,6 +4,14 @@
 
 > **隐私与配置分离原则**：`wk3s` 仓库本身只提供通用控制面、网关渲染器与 Web 控制台实现，**不包含任何具体业务或个人服务配置**。所有实际运行的服务清单、密钥、本地域名和扫描目录均在用户本机私有目录（默认 `~/services`，可通过 `WK3S_SERVICES_DIR` 指定）中独立维护。
 
+## 文档导航（新项目接入必读）
+
+- **[新项目接入指南（`docs/project-onboarding.md`）](docs/project-onboarding.md)**：新项目完成开发后的接入自检清单（`.wasm` 探活、`CALCIT_HTTP_UPSTREAMS` 上游注入、`unionid`/`exec` 侧车、`CronJob` 密钥头）、三种标准收纳路径（项目自带 `k8s/local-cluster.yaml`、纯本地 `~/services/manifests/`、`spin.toml` 自动合成）、4 类可直接复制的 YAML 模板以及常见故障排查表。
+- **[YAML 资源字段与配置参考（`docs/manifest-reference.md`）](docs/manifest-reference.md)**：`~/services/cluster.yaml` 全局配置、环境变量、回环端口分配区间（`8080` / `22080` / `30000..=30999` / `31000..=31999`）与全部 8 类资源字段定义。
+- **可直接复制的清单示例**：
+  - [`examples/sample-app.yaml`](examples/sample-app.yaml)：最小无状态 WASI HTTP 服务 + Caddy 本地域名模板。
+  - [`examples/fullstack-with-db-and-cron.yaml`](examples/fullstack-with-db-and-cron.yaml)：含 `Secret`、`ConfigMap`、`StatefulSet (unionid)`、`Deployment (spin + upstreams)`、`Ingress` 与 `CronJob` 的完整全栈模板。
+
 ## 模块状态与职责边界
 
 - **状态**：`experimental`（`0.1.0`，macOS 原生 WASI 本地多应用集群编排、双向声明式同步与 Caddy Ingress 控制面）。

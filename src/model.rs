@@ -1748,4 +1748,16 @@ spec:
             }
         }
     }
+
+    #[test]
+    fn parses_bundled_example_manifests() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let sample = load_manifest_file(&root.join("examples/sample-app.yaml"))
+            .expect("parse examples/sample-app.yaml");
+        assert_eq!(sample.len(), 4);
+
+        let fullstack = load_manifest_file(&root.join("examples/fullstack-with-db-and-cron.yaml"))
+            .expect("parse examples/fullstack-with-db-and-cron.yaml");
+        assert_eq!(fullstack.len(), 9);
+    }
 }
