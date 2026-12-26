@@ -1028,18 +1028,18 @@ fn diff_single_resource_live_vs_file(
                 diffs.push(format!("CronJob/{}: httpTrigger 触发器配置已变更", name));
             }
         }
-        (ManifestResource::ConfigMap(l), ManifestResource::ConfigMap(f)) => {
-            if l.merged_data() != f.merged_data() {
-                diffs.push(format!("ConfigMap/{}: 配置键值已变更", l.metadata.name));
-            }
+        (ManifestResource::ConfigMap(l), ManifestResource::ConfigMap(f))
+            if l.merged_data() != f.merged_data() =>
+        {
+            diffs.push(format!("ConfigMap/{}: 配置键值已变更", l.metadata.name));
         }
-        (ManifestResource::Secret(l), ManifestResource::Secret(f)) => {
-            if l.env_file != f.env_file || l.inline_data() != f.inline_data() {
-                diffs.push(format!(
-                    "Secret/{}: 密钥键值或 envFile 已变更",
-                    l.metadata.name
-                ));
-            }
+        (ManifestResource::Secret(l), ManifestResource::Secret(f))
+            if l.env_file != f.env_file || l.inline_data() != f.inline_data() =>
+        {
+            diffs.push(format!(
+                "Secret/{}: 密钥键值或 envFile 已变更",
+                l.metadata.name
+            ));
         }
         _ => {}
     }
