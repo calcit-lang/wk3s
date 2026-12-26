@@ -41,6 +41,7 @@ pub struct ClusterWorkspaceConfig {
 #[derive(Debug, Clone)]
 pub struct Wk3sPaths {
     pub home: PathBuf,
+    pub user_home_override: Option<PathBuf>,
 }
 
 impl Wk3sPaths {
@@ -49,17 +50,40 @@ impl Wk3sPaths {
             if !custom.trim().is_empty() {
                 return Ok(Self {
                     home: PathBuf::from(custom),
+                    user_home_override: None,
                 });
             }
         }
         let user_home = env::var("HOME").context("HOME environment variable is not set")?;
         Ok(Self {
             home: PathBuf::from(user_home).join(".wk3s"),
+            user_home_override: None,
         })
     }
 
     pub fn from_home(home: impl Into<PathBuf>) -> Self {
-        Self { home: home.into() }
+        Self {
+            home: home.into(),
+            user_home_override: None,
+        }
+    }
+
+    pub fn from_home_with_user_home(
+        home: impl Into<PathBuf>,
+        user_home: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            home: home.into(),
+            user_home_override: Some(user_home.into()),
+        }
+    }
+
+    pub fn resolve_user_home(&self) -> Result<PathBuf> {
+        if let Some(custom) = &self.user_home_override {
+            return Ok(custom.clone());
+        }
+        let user_home = env::var("HOME").context("HOME environment variable is not set")?;
+        Ok(PathBuf::from(user_home))
     }
 
     pub fn ensure_dirs(&self) -> Result<()> {

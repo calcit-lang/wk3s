@@ -7,6 +7,7 @@
 ## 文档导航（新项目接入必读）
 
 - **[新项目接入指南（`docs/project-onboarding.md`）](docs/project-onboarding.md)**：新项目完成开发后的接入自检清单（`.wasm` 探活、`CALCIT_HTTP_UPSTREAMS` 上游注入、`unionid`/`exec`/`calcit-realtime` 运行时、`CronJob` 密钥头）、三种标准收纳路径、可直接复制的 YAML 模板以及常见故障排查表。
+- **[WASI 社区标准 WIT 存储与可移植组件插件指南（`docs/wasi-wit-storage-and-plugins.md`）](docs/wasi-wit-storage-and-plugins.md)**：说明如何通过 `calcit-bindgen import-wit` 接入 `wasi:keyvalue` / Spin SQLite / PostgreSQL，通过 `deps.cirru` `:wasi-components`（`:sha256` 完整性锁定）静态组合 Rust/C/Zig 纯计算插件并在 `calcit test` 零配置运行，以及使用 `unionid.calcit`（`UnidBackend :wasi` vs `:mock`）对接本地 `unionid` `StatefulSet`。
 - **[YAML 资源字段与配置参考（`docs/manifest-reference.md`）](docs/manifest-reference.md)**：`~/services/cluster.yaml` 全局配置、环境变量、回环端口分配区间（`8080` / `22080` / `30000..=30999` / `31000..=31999`）与全部 8 类资源字段定义（含 `Secret.envFile`、`Ingress` `staticDir` 与 `runtime: calcit-realtime`）。
 - **[Linux `k3s` / SpinKube 双端连续性指南（`docs/linux-k3s-compatibility.md`）](docs/linux-k3s-compatibility.md)**：说明同一份 Calcit WASI `.wasm` 组件如何在 macOS 个人工作站 `wk3s` 与 Linux 生产环境 `k3s`（SpinKube / `containerd-shim-spin` / wasmCloud）之间无缝运行，并通过 `wk3s export-k8s` 一键导出生产清单。
 - **可直接复制的清单示例**：
@@ -15,7 +16,7 @@
 
 ## 模块状态与职责边界
 
-- **状态**：`experimental`（`0.1.0`，macOS 个人工作站长期运行控制面、双向声明式同步、Caddy Ingress 控制器与 Linux `k3s` / SpinKube 清单导出器）。
+- **状态**：`experimental`（`0.2.0`，macOS 个人工作站长期运行控制面、双向声明式同步、实时资源遥测、Caddy Ingress 控制器与 Linux `k3s` / SpinKube 清单导出器）。
 - **职责**：
   - 维护基于 Unix Domain Socket（`~/.wk3s/wk3s.sock`）与 macOS `launchd` 登录自启（`wk3s system install`）的控制面守护进程，以严格 `0700` / `0600` 权限持久化 `~/.wk3s/state.json` 与生成的 `spin.toml`，并内置 20 MiB 自动日志轮转（`.log.1..3` `copy/truncate`）。
   - 解析 Kubernetes 风格多文档 `---` YAML 清单，支持 `Secret.envFile` 引用外部 `.env` 密钥文件（导出时不泄露密钥明文），并将相对路径按清单文件所在目录规范化为绝对路径。
@@ -23,7 +24,7 @@
   - 对运行中的 `Deployment` 执行**零停机蓝绿热重载**：先在新回环端口拉起新 `.wasm` 实例并通过 `readinessProbe` 探活，再通过 Caddy 原子切流、排空 150ms 在途请求后终止旧进程；若新实例探活失败则自动保留原健康进程不中断服务。
   - 聚合所有命名空间的 `networking.k8s.io/v1` `Ingress` 规则，生成仅绑定双栈回环（`bind 127.0.0.1 ::1`）的 `~/.wk3s/gateway/Caddyfile`，支持 `staticDir` 前端静态目录由 Caddy 直出（`zstd`/`gzip`）、`flush_interval -1` 零缓冲 SSE 流式响应与原生 WebSocket `Upgrade` 透传，并对内置 Web 控制台（`127.0.0.1:22080`）实施严格回环/`*.localhost` `Origin` & `Host` CSRF 防护。
   - 支持 `Deployment` 与 `StatefulSet` 的声明式按需启停（`spec.replicas: 0 | 1`）以及进程异常退出时的 `CrashLoopBackOff` 指数退避保护（`1s, 2s, 4s, ..., 300s`，连续健康运行满 60 秒自动重置，手动 `apply`/`scale`/控制台重启立即清除退避）。
-  - 提供 `wk3s export-k8s` CLI 与控制台一键导出能力，将工作站资源无缝转换为标准 Linux `k3s` + SpinKube（`SpinApp` + 集群内 DNS `CALCIT_HTTP_UPSTREAMS`）多文档 YAML。
+  - 提供内置三栏式 Web 管理控制台（`127.0.0.1:22080`），实时采集工作负载与 Caddy 网关的 RSS 内存与 CPU% 指标，支持一键触发 `unionid` `.redb` 快照备份与历史浏览、一键切换 macOS `LaunchAgent` 登录开机自启，以及将工作站资源通过 `wk3s export-k8s` 无缝转换为标准 Linux `k3s` + SpinKube（`SpinApp` + 集群内 DNS `CALCIT_HTTP_UPSTREAMS`）多文档 YAML。
 - **非职责**：
   - 不管理 Linux 容器镜像、cgroups/namespace 或跨物理机 Overlay 网络。
   - 不在仓库内存储任何具体业务服务清单、密钥或本机目录路径。

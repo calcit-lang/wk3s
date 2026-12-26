@@ -1,5 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,11 +14,93 @@ use tokio::sync::{Mutex, Notify};
 
 use crate::daemon::DaemonController;
 use crate::k8s_export::{export_resources_to_k8s_yaml, K8sExportOptions, DEFAULT_K8S_IMAGE_PREFIX};
+use crate::launchd::{
+    query_launch_agent_status_for_paths, set_launch_agent_enabled_from_daemon, LAUNCHD_LABEL,
+};
 use crate::model::{ns_key, split_ns_key, ANNOTATION_ORIGIN_MANIFEST, ANNOTATION_PROJECT_DIR};
 use crate::paths::format_age;
 use crate::sync::{
     collect_live_namespace_resources, render_namespace_manifest_yaml, scan_namespace_manifest_files,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProcessMetrics {
+    pub rss_kb: u64,
+    pub cpu_percent: f32,
+}
+
+impl ProcessMetrics {
+    pub fn rss_bytes(&self) -> u64 {
+        self.rss_kb.saturating_mul(1024)
+    }
+
+    pub fn format_rss_mb(&self) -> String {
+        format!("{:.1} MB", self.rss_kb as f64 / 1024.0)
+    }
+
+    pub fn rounded_cpu_percent(&self) -> f64 {
+        ((self.cpu_percent as f64) * 10.0).round() / 10.0
+    }
+}
+
+pub fn parse_ps_metrics_output(raw: &str) -> BTreeMap<u32, ProcessMetrics> {
+    let mut map = BTreeMap::new();
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(pid_raw), Some(rss_raw), Some(cpu_raw)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let Ok(pid) = pid_raw.parse::<u32>() else {
+            continue;
+        };
+        if pid == 0 {
+            continue;
+        }
+        let Ok(rss_kb) = rss_raw.parse::<u64>() else {
+            continue;
+        };
+        let cpu_norm = cpu_raw.replace(',', ".");
+        let Ok(cpu_percent) = cpu_norm.parse::<f32>() else {
+            continue;
+        };
+        map.insert(
+            pid,
+            ProcessMetrics {
+                rss_kb,
+                cpu_percent,
+            },
+        );
+    }
+    map
+}
+
+pub fn sample_process_metrics(pids: &[u32]) -> BTreeMap<u32, ProcessMetrics> {
+    let unique: Vec<String> = pids
+        .iter()
+        .copied()
+        .filter(|&p| p > 0)
+        .collect::<BTreeSet<u32>>()
+        .into_iter()
+        .map(|p| p.to_string())
+        .collect();
+    if unique.is_empty() {
+        return BTreeMap::new();
+    }
+    let csv = unique.join(",");
+    let Ok(out) = Command::new("ps")
+        .env("LC_ALL", "C")
+        .args(["-o", "pid=,rss=,%cpu=", "-p", &csv])
+        .output()
+    else {
+        return BTreeMap::new();
+    };
+    if out.stdout.is_empty() {
+        return BTreeMap::new();
+    }
+    parse_ps_metrics_output(&String::from_utf8_lossy(&out.stdout))
+}
 
 const CONSOLE_HTML: &str = include_str!("console_ui.html");
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
@@ -492,6 +575,104 @@ async fn handle_http_client(
                 Err(e) => write_error_json(&mut stream, 400, &format!("{:#}", e)).await,
             }
         }
+        ("GET", "/api/backups") => {
+            let ns = req
+                .query
+                .get("namespace")
+                .cloned()
+                .unwrap_or_else(|| "default".to_string());
+            let listing = {
+                let ctrl = shared.lock().await;
+                ctrl.list_unionid_backups(&ns)
+            };
+            write_json_response(
+                &mut stream,
+                200,
+                &json!({
+                    "ok": true,
+                    "namespace": listing.namespace,
+                    "has_unionid": listing.has_unionid,
+                    "databases": listing.databases,
+                    "backups": listing.backups,
+                }),
+            )
+            .await
+        }
+        ("POST", "/api/workloads/backup") => {
+            #[derive(Deserialize)]
+            struct BackupReq {
+                namespace: String,
+                #[serde(default)]
+                name: Option<String>,
+            }
+            let payload: BackupReq = match serde_json::from_slice(&req.body) {
+                Ok(p) => p,
+                Err(e) => return write_error_json(&mut stream, 400, &e.to_string()).await,
+            };
+            let res = {
+                let ctrl = shared.lock().await;
+                ctrl.backup_unionid_databases(&payload.namespace, payload.name.as_deref())
+            };
+            match res {
+                Ok(created) => {
+                    let first = created.first();
+                    write_json_response(
+                        &mut stream,
+                        200,
+                        &json!({
+                            "ok": true,
+                            "namespace": payload.namespace,
+                            "filename": first.map(|e| e.filename.as_str()),
+                            "size_bytes": first.map(|e| e.size_bytes),
+                            "modified_at": first.map(|e| e.modified_at.as_str()),
+                            "db_name": first.map(|e| e.db_name.as_str()),
+                            "created": created,
+                        }),
+                    )
+                    .await
+                }
+                Err(e) => write_error_json(&mut stream, 400, &format!("{:#}", e)).await,
+            }
+        }
+        ("POST", "/api/system/launchd") => {
+            #[derive(Deserialize)]
+            struct LaunchdToggleReq {
+                enabled: bool,
+            }
+            let payload: LaunchdToggleReq = match serde_json::from_slice(&req.body) {
+                Ok(p) => p,
+                Err(e) => return write_error_json(&mut stream, 400, &e.to_string()).await,
+            };
+            let res = {
+                let ctrl = shared.lock().await;
+                set_launch_agent_enabled_from_daemon(
+                    &ctrl.paths,
+                    ctrl.state.gateway_port,
+                    payload.enabled,
+                )
+            };
+            match res {
+                Ok(st) => {
+                    write_json_response(
+                        &mut stream,
+                        200,
+                        &json!({
+                            "ok": true,
+                            "enabled": st.installed,
+                            "launchd": {
+                                "installed": st.installed,
+                                "loaded": st.loaded,
+                                "label": st.label,
+                                "plist_path": st.plist_path.to_string_lossy(),
+                                "detail": st.launchctl_detail,
+                            },
+                        }),
+                    )
+                    .await
+                }
+                Err(e) => write_error_json(&mut stream, 400, &format!("{:#}", e)).await,
+            }
+        }
         ("POST", "/api/sync/import-project") => {
             #[derive(Deserialize)]
             struct ImportReq {
@@ -528,8 +709,34 @@ fn default_true() -> bool {
     true
 }
 
+fn build_launchd_json(ctrl: &DaemonController) -> Value {
+    match query_launch_agent_status_for_paths(&ctrl.paths) {
+        Ok(st) => json!({
+            "installed": st.installed,
+            "loaded": st.loaded,
+            "label": st.label,
+            "plist_path": st.plist_path.to_string_lossy(),
+            "detail": st.launchctl_detail,
+        }),
+        Err(_) => json!({
+            "installed": false,
+            "loaded": false,
+            "label": LAUNCHD_LABEL,
+            "plist_path": Value::Null,
+            "detail": Value::Null,
+        }),
+    }
+}
+
 fn build_gateway_status_json(ctrl: &DaemonController) -> Value {
     let st = &ctrl.state;
+    let mut pids = Vec::new();
+    if let Some(cpid) = st.caddy_pid {
+        pids.push(cpid);
+    }
+    let metrics_map = sample_process_metrics(&pids);
+    let caddy_metrics = st.caddy_pid.and_then(|cpid| metrics_map.get(&cpid));
+
     let mut routes = Vec::new();
     for ing in st.ingresses.values() {
         let ns = ing.resource.metadata.effective_namespace();
@@ -567,8 +774,12 @@ fn build_gateway_status_json(ctrl: &DaemonController) -> Value {
         "console_url": format!("http://{}:{}", st.console_host, st.gateway_port),
         "console_loopback": format!("http://127.0.0.1:{}", st.console_port),
         "caddy_pid": st.caddy_pid,
+        "rss_bytes": caddy_metrics.map(|m| m.rss_bytes()),
+        "rss_mb": caddy_metrics.map(|m| m.format_rss_mb()),
+        "cpu_percent": caddy_metrics.map(|m| m.rounded_cpu_percent()),
         "daemon_pid": std::process::id(),
         "services_dir": ctrl.services_dir().to_string_lossy(),
+        "launchd": build_launchd_json(ctrl),
         "routes": routes,
     })
 }
@@ -576,7 +787,31 @@ fn build_gateway_status_json(ctrl: &DaemonController) -> Value {
 fn build_console_state_json(ctrl: &mut DaemonController) -> Value {
     let sdir = ctrl.services_dir();
     let mapped_files = scan_namespace_manifest_files(&sdir);
+    let launchd_json = build_launchd_json(ctrl);
     let st = &ctrl.state;
+
+    // Sample live RSS & CPU% for Caddy + all active running workloads in one batched `ps` call
+    let mut pids_to_sample = Vec::new();
+    if let Some(cpid) = st.caddy_pid {
+        pids_to_sample.push(cpid);
+    }
+    for dep in st.deployments.values() {
+        if dep.resource.spec.effective_replicas() > 0 && dep.status == "Running" {
+            if let Some(pid) = dep.pid {
+                pids_to_sample.push(pid);
+            }
+        }
+    }
+    for sts in st.stateful_sets.values() {
+        if sts.resource.spec.effective_replicas() > 0 && sts.status == "Running" {
+            if let Some(pid) = sts.pid {
+                pids_to_sample.push(pid);
+            }
+        }
+    }
+    let metrics_map = sample_process_metrics(&pids_to_sample);
+    let caddy_metrics = st.caddy_pid.and_then(|cpid| metrics_map.get(&cpid));
+    let mut workloads_rss_kb: u64 = 0;
 
     // Map (namespace, target_kind, target_workload) -> Vec<(ingress_name, host, url, service_name)>
     let mut workload_domains: BTreeMap<(String, String, String), Vec<Value>> = BTreeMap::new();
@@ -613,6 +848,7 @@ fn build_console_state_json(ctrl: &mut DaemonController) -> Value {
     for (k, dep) in &st.deployments {
         let (ns, name) = split_ns_key(k);
         let desired = dep.resource.spec.effective_replicas();
+        let is_running = desired > 0 && dep.status == "Running";
         let ready = if desired == 0 {
             "0/0"
         } else if dep.status == "Running" {
@@ -620,6 +856,14 @@ fn build_console_state_json(ctrl: &mut DaemonController) -> Value {
         } else {
             "0/1"
         };
+        let proc_m = if is_running {
+            dep.pid.and_then(|p| metrics_map.get(&p))
+        } else {
+            None
+        };
+        if let Some(m) = proc_m {
+            workloads_rss_kb = workloads_rss_kb.saturating_add(m.rss_kb);
+        }
         let mapped_file = mapped_files.get(ns).map(|p| {
             p.file_name()
                 .unwrap_or_default()
@@ -661,6 +905,9 @@ fn build_console_state_json(ctrl: &mut DaemonController) -> Value {
             "ready": ready,
             "status": if desired == 0 { "Stopped" } else { dep.status.as_str() },
             "pid": dep.pid,
+            "rss_bytes": proc_m.map(|m| m.rss_bytes()),
+            "rss_mb": proc_m.map(|m| m.format_rss_mb()),
+            "cpu_percent": proc_m.map(|m| m.rounded_cpu_percent()),
             "port": dep.port,
             "endpoint": format!("127.0.0.1:{}", dep.port),
             "wasm": dep.resource.spec.wasm,
@@ -685,6 +932,7 @@ fn build_console_state_json(ctrl: &mut DaemonController) -> Value {
     for (k, sts) in &st.stateful_sets {
         let (ns, name) = split_ns_key(k);
         let desired = sts.resource.spec.effective_replicas();
+        let is_running = desired > 0 && sts.status == "Running";
         let ready = if desired == 0 {
             "0/0"
         } else if sts.status == "Running" {
@@ -692,6 +940,14 @@ fn build_console_state_json(ctrl: &mut DaemonController) -> Value {
         } else {
             "0/1"
         };
+        let proc_m = if is_running {
+            sts.pid.and_then(|p| metrics_map.get(&p))
+        } else {
+            None
+        };
+        if let Some(m) = proc_m {
+            workloads_rss_kb = workloads_rss_kb.saturating_add(m.rss_kb);
+        }
         let mapped_file = mapped_files.get(ns).map(|p| {
             p.file_name()
                 .unwrap_or_default()
@@ -723,6 +979,9 @@ fn build_console_state_json(ctrl: &mut DaemonController) -> Value {
             "ready": ready,
             "status": if desired == 0 { "Stopped" } else { sts.status.as_str() },
             "pid": sts.pid,
+            "rss_bytes": proc_m.map(|m| m.rss_bytes()),
+            "rss_mb": proc_m.map(|m| m.format_rss_mb()),
+            "cpu_percent": proc_m.map(|m| m.rounded_cpu_percent()),
             "port": sts.port,
             "endpoint": format!("127.0.0.1:{}", sts.port),
             "db_path": db_path,
@@ -795,6 +1054,9 @@ fn build_console_state_json(ctrl: &mut DaemonController) -> Value {
 
     let _ = ns_key("a", "b");
 
+    let caddy_rss_kb = caddy_metrics.map(|m| m.rss_kb).unwrap_or(0);
+    let total_rss_kb = workloads_rss_kb.saturating_add(caddy_rss_kb);
+
     json!({
         "daemon_pid": std::process::id(),
         "gateway_port": st.gateway_port,
@@ -802,11 +1064,19 @@ fn build_console_state_json(ctrl: &mut DaemonController) -> Value {
         "console_port": st.console_port,
         "console_url": format!("http://{}:{}", st.console_host, st.gateway_port),
         "caddy_pid": st.caddy_pid,
+        "caddy_rss_bytes": caddy_metrics.map(|m| m.rss_bytes()),
+        "caddy_rss_mb": caddy_metrics.map(|m| m.format_rss_mb()),
+        "caddy_cpu_percent": caddy_metrics.map(|m| m.rounded_cpu_percent()),
+        "workloads_rss_bytes": workloads_rss_kb.saturating_mul(1024),
+        "workloads_rss_mb": format!("{:.1} MB", workloads_rss_kb as f64 / 1024.0),
+        "total_rss_bytes": total_rss_kb.saturating_mul(1024),
+        "total_rss_mb": format!("{:.1} MB", total_rss_kb as f64 / 1024.0),
         "caddy_admin_addr": st.caddy_admin_addr,
         "started_at": st.started_at,
         "uptime": format_age(&st.started_at),
         "services_dir": sdir.to_string_lossy(),
         "manifests_dir": sdir.join("manifests").to_string_lossy(),
+        "launchd": launchd_json,
         "workloads": workloads,
         "cron_jobs": cron_jobs,
     })
@@ -1193,5 +1463,266 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(allowed.status, 200);
+    }
+
+    #[test]
+    fn parses_ps_metrics_output_across_formats_and_skips_invalid_lines() {
+        let raw = "\
+  1024  14540   0.3
+  2048  28672  12.6
+  3072    512   0,8
+  bad   line   here
+     0   1000   0.0
+";
+        let map = parse_ps_metrics_output(raw);
+        assert_eq!(map.len(), 3);
+
+        let m1 = map.get(&1024).unwrap();
+        assert_eq!(m1.rss_kb, 14540);
+        assert_eq!(m1.rss_bytes(), 14540 * 1024);
+        assert_eq!(m1.format_rss_mb(), "14.2 MB");
+        assert!((m1.cpu_percent - 0.3).abs() < 0.001);
+
+        let m2 = map.get(&2048).unwrap();
+        assert_eq!(m2.rss_kb, 28672);
+        assert_eq!(m2.format_rss_mb(), "28.0 MB");
+        assert!((m2.cpu_percent - 12.6).abs() < 0.001);
+
+        let m3 = map.get(&3072).unwrap();
+        assert_eq!(m3.format_rss_mb(), "0.5 MB");
+        assert!((m3.cpu_percent - 0.8).abs() < 0.001);
+
+        // Live self-PID sampling smoke test
+        let self_pid = std::process::id();
+        let live = sample_process_metrics(&[self_pid, self_pid, 0]);
+        let self_m = live.get(&self_pid).expect("expected current PID metrics");
+        assert!(self_m.rss_kb > 0);
+        assert_eq!(sample_process_metrics(&[]).len(), 0);
+    }
+
+    #[tokio::test]
+    async fn console_http_server_serves_backups_launchd_toggle_and_enforces_csrf() {
+        use crate::model::{
+            ObjectMeta, StatefulSetResource, StatefulSetSpec, StatefulSetState, UnionidSpec,
+        };
+        use crate::paths::now_rfc3339;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_user_home = tmp.path().join("fake-home");
+        fs::create_dir_all(&fake_user_home).unwrap();
+        let paths = Wk3sPaths::from_home_with_user_home(tmp.path().join("wk3s"), &fake_user_home);
+
+        let mut ctrl = DaemonController::load_or_init(paths, Some(18088)).unwrap();
+
+        // Register a unionid StatefulSet with an existing .redb file in isolated tempdir
+        let data_dir = tmp.path().join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let db_file = data_dir.join("catalog.redb");
+        fs::write(&db_file, vec![42u8; 8192]).unwrap();
+
+        ctrl.state.ensure_namespace("catalog");
+        ctrl.state.stateful_sets.insert(
+            ns_key("catalog", "catalog-db"),
+            StatefulSetState {
+                resource: StatefulSetResource {
+                    api_version: "apps/v1".into(),
+                    metadata: ObjectMeta {
+                        name: "catalog-db".into(),
+                        namespace: Some("catalog".into()),
+                        labels: BTreeMap::new(),
+                        annotations: BTreeMap::new(),
+                    },
+                    spec: StatefulSetSpec {
+                        runtime: "unionid".into(),
+                        replicas: Some(1),
+                        wasm: None,
+                        snapshot_path: None,
+                        host_command: None,
+                        build_command: None,
+                        working_dir: None,
+                        env: Vec::new(),
+                        env_from: Vec::new(),
+                        upstreams: Vec::new(),
+                        unionid: Some(UnionidSpec {
+                            db_path: db_file.to_string_lossy().into_owned(),
+                            migrations_dir: None,
+                            queries_dir: None,
+                            auth_token_env: None,
+                            read_only: false,
+                        }),
+                        exec: None,
+                        readiness_probe: None,
+                    },
+                },
+                port: 31005,
+                pid: Some(std::process::id()),
+                status: "Running".into(),
+                fingerprint: String::new(),
+                restarts: 0,
+                consecutive_failures: 0,
+                next_retry_at_ms: None,
+                last_started_at_ms: None,
+                created_at: now_rfc3339(),
+                updated_at: now_rfc3339(),
+                applied_from_path: None,
+            },
+        );
+
+        let shared = Arc::new(Mutex::new(ctrl));
+        let notify = Arc::new(Notify::new());
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        spawn_console_http_server(listener, shared, notify);
+
+        // 1. CSRF guard MUST reject cross-origin POST on both new POST endpoints
+        for route in ["/api/workloads/backup", "/api/system/launchd"] {
+            let blocked = send_loopback_http(
+                port,
+                "POST",
+                route,
+                &[
+                    (
+                        "Origin".to_string(),
+                        "https://attacker.example.org".to_string(),
+                    ),
+                    ("Content-Type".to_string(), "application/json".to_string()),
+                ],
+                Some(b"{\"namespace\":\"catalog\",\"enabled\":true}"),
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+            assert_eq!(blocked.status, 403, "expected 403 on {}", route);
+        }
+
+        // 2. Initially GET /api/backups?namespace=catalog returns empty list with has_unionid=true
+        let list0 = send_loopback_http(
+            port,
+            "GET",
+            "/api/backups?namespace=catalog",
+            &[],
+            None,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(list0.status, 200);
+        let j0: Value = serde_json::from_str(&list0.body).unwrap();
+        assert_eq!(j0["has_unionid"], json!(true));
+        assert_eq!(j0["backups"].as_array().unwrap().len(), 0);
+
+        // 3. POST /api/workloads/backup creates a .redb snapshot and returns filename & size
+        let origin_hdr = format!("http://127.0.0.1:{}", port);
+        let b1 = send_loopback_http(
+            port,
+            "POST",
+            "/api/workloads/backup",
+            &[
+                ("Origin".to_string(), origin_hdr.clone()),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ],
+            Some(b"{\"namespace\":\"catalog\",\"name\":\"catalog-db\"}"),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(b1.status, 200, "body: {}", b1.body);
+        let jb1: Value = serde_json::from_str(&b1.body).unwrap();
+        let fname1 = jb1["filename"].as_str().unwrap().to_string();
+        assert!(fname1.starts_with("catalog-snapshot-") && fname1.ends_with(".redb"));
+        assert_eq!(jb1["size_bytes"], json!(8192));
+        assert_eq!(jb1["db_name"], json!("catalog.redb"));
+
+        // Create a second slightly newer backup and verify newest-first ordering on GET /api/backups
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        fs::write(&db_file, vec![7u8; 12288]).unwrap();
+        let b2 = send_loopback_http(
+            port,
+            "POST",
+            "/api/workloads/backup",
+            &[
+                ("Origin".to_string(), origin_hdr.clone()),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ],
+            Some(b"{\"namespace\":\"catalog\"}"),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(b2.status, 200);
+        let jb2: Value = serde_json::from_str(&b2.body).unwrap();
+        let fname2 = jb2["filename"].as_str().unwrap().to_string();
+
+        let list2 = send_loopback_http(
+            port,
+            "GET",
+            "/api/backups?namespace=catalog",
+            &[],
+            None,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(list2.status, 200);
+        let j2: Value = serde_json::from_str(&list2.body).unwrap();
+        let arr = j2["backups"].as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["filename"], json!(fname2));
+        assert_eq!(arr[0]["size_bytes"], json!(12288));
+        assert_eq!(arr[1]["filename"], json!(fname1));
+        assert_eq!(arr[1]["size_bytes"], json!(8192));
+
+        // 4. POST /api/system/launchd installs & removes LaunchAgent plist cleanly in fake_user_home
+        let l_on = send_loopback_http(
+            port,
+            "POST",
+            "/api/system/launchd",
+            &[
+                ("Origin".to_string(), origin_hdr.clone()),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ],
+            Some(b"{\"enabled\":true}"),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(l_on.status, 200, "body: {}", l_on.body);
+        let j_on: Value = serde_json::from_str(&l_on.body).unwrap();
+        assert_eq!(j_on["launchd"]["installed"], json!(true));
+        assert_eq!(j_on["launchd"]["label"], json!("org.calcit-lang.wk3s"));
+        let expected_plist = fake_user_home.join("Library/LaunchAgents/org.calcit-lang.wk3s.plist");
+        assert!(expected_plist.is_file());
+
+        // Verify /api/state & /api/gateway-status include launchd + process RSS metrics
+        let st_resp =
+            send_loopback_http(port, "GET", "/api/state", &[], None, Duration::from_secs(3))
+                .await
+                .unwrap();
+        assert_eq!(st_resp.status, 200);
+        let j_st: Value = serde_json::from_str(&st_resp.body).unwrap();
+        assert_eq!(j_st["launchd"]["installed"], json!(true));
+        assert!(j_st["workloads"][0]["rss_bytes"].as_u64().unwrap() > 0);
+        assert!(j_st["workloads"][0]["rss_mb"]
+            .as_str()
+            .unwrap()
+            .ends_with(" MB"));
+
+        let l_off = send_loopback_http(
+            port,
+            "POST",
+            "/api/system/launchd",
+            &[
+                ("Origin".to_string(), origin_hdr),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ],
+            Some(b"{\"enabled\":false}"),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(l_off.status, 200);
+        let j_off: Value = serde_json::from_str(&l_off.body).unwrap();
+        assert_eq!(j_off["launchd"]["installed"], json!(false));
+        assert!(!expected_plist.exists());
     }
 }

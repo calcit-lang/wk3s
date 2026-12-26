@@ -20,8 +20,9 @@
      CALCIT_HTTP_UPSTREAMS=<别名>=http://127.0.0.1:<实际端口>[,<别名2>=http://127.0.0.1:<端口2>]
      ```
      对于 `runtime: spin`，`wk3s` 同时会自动把对应 `http://127.0.0.1:<实际端口>` 写入生成的 `spin.toml` `allowed_outbound_hosts` 白名单，无需手动硬编码端口号。
-3. **有状态数据库或本地侧车（可选）**：
-   - **`runtime: unionid`**：提供 `migrationsDir`（可选）、`queriesDir`（可选）与鉴权 Token 环境变量名（如 `UNIONID_AUTH_TOKEN`）。`wk3s` 会在启动进程前自动执行 `unionid migration apply`，再以 `--no-tcp --http-addr 127.0.0.1:<port>` 启动服务并携带 Bearer Token 校验 `GET /v1/health`。
+3. **有状态数据库、WIT 存储或可移植组件插件（可选）**：
+   - **`runtime: unionid`**：提供 `migrationsDir`（可选）、`queriesDir`（可选）与鉴权 Token 环境变量名（如 `UNIONID_AUTH_TOKEN`）。`wk3s` 会在启动进程前自动执行 `unionid migration apply`，再以 `--no-tcp --http-addr 127.0.0.1:<port>` 启动服务并携带 Bearer Token 校验 `GET /v1/health`；控制台右侧详情栏支持一键创建 `.redb` 快照备份并查看备份历史。
+   - **社区标准 WIT 存储与 Rust/C/Zig WIT 插件组件**：若应用需通过 `calcit-bindgen import-wit` 接入 `wasi:keyvalue` / Spin SQLite / PostgreSQL，或通过 `deps.cirru` `:wasi-components` 静态组合第三方 `.wasm` 纯计算插件，以及在 `unionid.calcit` 中设计 `:wasi` / `:mock` 双模式单元测试，请参见 **[WASI 社区标准 WIT 存储与可移植组件插件指南（`docs/wasi-wit-storage-and-plugins.md`）](wasi-wit-storage-and-plugins.md)**。
    - **`runtime: exec`**：任意需要伴随运行的本地二进制或脚本侧车，支持通过环境变量 `PORT` 或命令行参数占位符 `{PORT}` 接收 `wk3s` 分配的回环端口（`31000..=31999`）。
 4. **定时任务触发接口（可选）**：
    - `wk3s` 的 `CronJob` 通过向集群内 `Service` 发送回环 HTTP 请求触发任务（默认 `POST`）。建议应用在内部路径（如 `/_internal/cron/<task>`）校验来自 `Secret` 的专用请求头（如 `X-Cron-Secret`）。

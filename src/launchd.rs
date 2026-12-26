@@ -230,35 +230,43 @@ pub fn uninstall_launch_agent() -> Result<(PathBuf, bool)> {
 }
 
 pub fn query_launch_agent_status() -> Result<LaunchAgentStatus> {
-    let user_home_raw = env::var("HOME").context("HOME environment variable is not set")?;
-    let user_home = PathBuf::from(user_home_raw);
+    let paths = Wk3sPaths::resolve()?;
+    query_launch_agent_status_for_paths(&paths)
+}
+
+pub fn query_launch_agent_status_for_paths(paths: &Wk3sPaths) -> Result<LaunchAgentStatus> {
+    let user_home = paths.resolve_user_home()?;
     let plist_path = launch_agent_plist_path(&user_home);
     let installed = plist_path.is_file();
 
-    let uid = unsafe { libc::geteuid() };
-    let service_target = format!("gui/{}/{}", uid, LAUNCHD_LABEL);
-    let print_out = Command::new("launchctl")
-        .args(["print", &service_target])
-        .output();
+    let (loaded, detail) = if paths.user_home_override.is_some() || !cfg!(target_os = "macos") {
+        (installed, None)
+    } else {
+        let uid = unsafe { libc::geteuid() };
+        let service_target = format!("gui/{}/{}", uid, LAUNCHD_LABEL);
+        let print_out = Command::new("launchctl")
+            .args(["print", &service_target])
+            .output();
 
-    let (loaded, detail) = match print_out {
-        Ok(out) if out.status.success() => {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let mut summary_parts = Vec::new();
-            for line in text.lines() {
-                let trimmed = line.trim();
-                if trimmed.starts_with("state =") || trimmed.starts_with("pid =") {
-                    summary_parts.push(trimmed.to_string());
+        match print_out {
+            Ok(out) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let mut summary_parts = Vec::new();
+                for line in text.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.starts_with("state =") || trimmed.starts_with("pid =") {
+                        summary_parts.push(trimmed.to_string());
+                    }
                 }
+                let summary = if summary_parts.is_empty() {
+                    Some(service_target)
+                } else {
+                    Some(format!("{} ({})", service_target, summary_parts.join(", ")))
+                };
+                (true, summary)
             }
-            let summary = if summary_parts.is_empty() {
-                Some(service_target)
-            } else {
-                Some(format!("{} ({})", service_target, summary_parts.join(", ")))
-            };
-            (true, summary)
+            _ => (false, None),
         }
-        _ => (false, None),
     };
 
     Ok(LaunchAgentStatus {
@@ -268,6 +276,76 @@ pub fn query_launch_agent_status() -> Result<LaunchAgentStatus> {
         loaded,
         launchctl_detail: detail,
     })
+}
+
+/// Toggles macOS `LaunchAgent` login auto-start safely from inside a live running `wk3s daemon`
+/// without calling `launchctl bootout` or `launchctl bootstrap` on the live job (so the active
+/// daemon process is never killed or duplicated mid-request and the HTTP response returns cleanly).
+pub fn set_launch_agent_enabled_from_daemon(
+    paths: &Wk3sPaths,
+    gateway_port: u16,
+    enabled: bool,
+) -> Result<LaunchAgentStatus> {
+    paths.ensure_dirs()?;
+    let user_home = paths.resolve_user_home()?;
+    let plist_path = launch_agent_plist_path(&user_home);
+    let real_macos = paths.user_home_override.is_none() && cfg!(target_os = "macos");
+
+    let uid = unsafe { libc::geteuid() };
+    let service_target = format!("gui/{}/{}", uid, LAUNCHD_LABEL);
+
+    if enabled {
+        let exe = env::current_exe().context("failed to resolve current wk3s executable path")?;
+        let exe = fs::canonicalize(&exe).unwrap_or(exe);
+        let services_dir_env = env::var("WK3S_SERVICES_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                paths
+                    .load_user_config()
+                    .services_dir
+                    .filter(|s| !s.trim().is_empty())
+            });
+        let current_path_env = env::var("PATH").ok();
+
+        let agents_dir = launch_agents_dir(&user_home);
+        fs::create_dir_all(&agents_dir)
+            .with_context(|| format!("failed to create {}", agents_dir.display()))?;
+
+        let plist_xml = render_launchd_plist(
+            &exe,
+            &user_home,
+            paths,
+            gateway_port,
+            services_dir_env.as_deref(),
+            current_path_env.as_deref(),
+        );
+        let tmp_plist = plist_path.with_extension("plist.tmp");
+        fs::write(&tmp_plist, plist_xml)
+            .with_context(|| format!("failed to write {}", tmp_plist.display()))?;
+        fs::rename(&tmp_plist, &plist_path)
+            .with_context(|| format!("failed to rename {}", plist_path.display()))?;
+
+        if real_macos {
+            let _ = Command::new("launchctl")
+                .args(["enable", &service_target])
+                .output();
+        }
+    } else {
+        if plist_path.exists() {
+            fs::remove_file(&plist_path)
+                .with_context(|| format!("failed to remove {}", plist_path.display()))?;
+        }
+        if real_macos {
+            // Only mark disabled in launchd's override DB for future logins; never bootout/unload
+            // the currently running daemon process so the active cluster stays up cleanly.
+            let _ = Command::new("launchctl")
+                .args(["disable", &service_target])
+                .output();
+        }
+    }
+
+    query_launch_agent_status_for_paths(paths)
 }
 
 fn xml_escape(raw: &str) -> String {
