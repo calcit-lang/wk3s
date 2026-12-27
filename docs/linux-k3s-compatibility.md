@@ -56,25 +56,66 @@ wk3s export-k8s -n demo-fullstack --image-prefix ghcr.io/example/apps
 
 ---
 
-## 3. 打包推送同一份 `.wasm` 到 OCI 仓库并在 Linux `k3s` 部署
+## 3. Linux 主机 `k3s` + SpinKube 节点一次性初始化（Runbook）
 
-1. **在 macOS 上编译并验证 `.wasm` 组件**：
+在新装的 Linux 主机（如 Ubuntu 24.04 / Debian 12，`x86_64` 或 `arm64`，2 vCPU / 4 GB RAM 即可承载数十个 WASI 组件实例）上，按以下三步完成环境准备。
+
+> **注意 `k3s` 的 `containerd` 模板约定**：`k3s` 重启时会重新生成 `config.toml`，注册 `containerd-shim-spin` 时必须写入同目录下的 **`config.toml.tmpl`** 模板文件，才能在节点重启后持久生效。
+
+```bash
+# 1. 安装单节点 k3s（内置 Traefik Ingress 与 local-path 本地持久化卷）
+curl -sfL https://get.k3s.io | INSTALL_K3S_EXEC="server --write-kubeconfig-mode 600" sh -
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+
+# 2. 安装 containerd-shim-spin-v2 并注册到 k3s 的 config.toml.tmpl
+ARCH=$(uname -m)
+curl -fsSL "https://github.com/spinframework/containerd-shim-spin/releases/download/v0.17.0/containerd-shim-spin-v2-linux-${ARCH}.tar.gz" \
+  | sudo tar -xz -C /usr/local/bin
+sudo chmod +x /usr/local/bin/containerd-shim-spin-v2
+
+sudo cp /var/lib/rancher/k3s/agent/etc/containerd/config.toml \
+        /var/lib/rancher/k3s/agent/etc/containerd/config.toml.tmpl
+cat <<'TOML' | sudo tee -a /var/lib/rancher/k3s/agent/etc/containerd/config.toml.tmpl
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.spin]
+  runtime_type = "io.containerd.spin.v2"
+TOML
+sudo systemctl restart k3s
+
+# 3. 安装 cert-manager 与 SpinKube（RuntimeClass + CRD + Shim Executor + Spin Operator）
+kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.16.2/cert-manager.yaml
+kubectl wait --for=condition=Available --timeout=180s -n cert-manager deployment --all
+
+kubectl apply -f https://github.com/spinframework/spin-operator/releases/download/v0.5.0/spin-operator.runtime-class.yaml
+kubectl apply -f https://github.com/spinframework/spin-operator/releases/download/v0.5.0/spin-operator.crds.yaml
+kubectl apply -f https://github.com/spinframework/spin-operator/releases/download/v0.5.0/spin-operator.shim-executor.yaml
+helm install spin-operator --namespace spin-operator --create-namespace --version 0.5.0 --wait \
+  oci://ghcr.io/spinframework/charts/spin-operator
+```
+
+---
+
+## 4. 打包推送同一份 `.wasm` 到 OCI 仓库并在 Linux `k3s` 部署
+
+1. **在 macOS 上编译并验证 `.wasm` 组件**（`.wasm` 与宿主机操作系统及 CPU 架构无关，Apple Silicon 编译出的组件可直接运行在 `x86_64` 或 `arm64` Linux `k3s` 上）：
    ```bash
    calcit calcit.cirru wasi --world http -o ./build/app.wasm
    wk3s apply -f k8s/local-cluster.yaml
    curl -fsS http://fullstack.wasi.localhost:8080/health
    ```
 2. **使用 `spin registry push` 将同一份 `.wasm` 推送为 OCI Wasm 工件**：
+   - **出站白名单注意**：打包进生产 OCI 工件的 `spin.toml` 中，`allowed_outbound_hosts` 须包含目标 Kubernetes 集群内 `Service` DNS（例如 `["http://demo-db.demo-fullstack.svc.cluster.local:7879"]`），以便 `containerd-shim-spin` 沙箱放行对集群内 `unionid` 服务的 HTTP 请求：
    ```bash
-   spin registry push --from ./spin.toml ghcr.io/example/apps/demo-web:latest
+   spin registry push --from ./spin.prod.toml ghcr.io/example/apps/demo-web:v0.1.0
    ```
-3. **在已安装 SpinKube（`containerd-shim-spin` + Spin Operator）的 Linux `k3s` 集群上部署**：
+3. **在 Linux `k3s` 集群上注入生产密钥并应用清单**：
+   - **状态库副本约束**：`unionid` 基于 `redb` 单进程独占文件锁保证事务一致性，在线上 `k3s` 中须保持 `StatefulSet` `replicas: 1`（无状态 `SpinApp` 则可自由多副本水平扩缩容）；
+   - **HTTPS 与 SSE 流式透传**：在导出的 `Ingress` 上添加 `cert-manager.io/cluster-issuer: letsencrypt-prod` 与 `tls:` 字段即可自动签发公网证书；`k3s` Traefik 配合 `calcit.web.sse` 的 `no-transform` / `X-Accel-Buffering: no` 响应头可直接无缓冲透传 SSE 流：
    ```bash
    wk3s export-k8s -f k8s/local-cluster.yaml --image-prefix ghcr.io/example/apps -o k3s-prod.yaml
-   # 在目标 k3s 集群预先创建生产环境 Secret（例如从受控环境文件创建）
+   # 在目标 k3s 集群预先从受控环境文件创建生产 Secret（避免将生产密钥写入 YAML）
    kubectl create namespace demo-fullstack --dry-run=client -o yaml | kubectl apply -f -
    kubectl -n demo-fullstack create secret generic demo-secrets --from-env-file=./prod.env
-   # 应用导出的生产拓扑清单
+   # 将 k3s-prod.yaml 中的镜像 tag 固定为 :v0.1.0、APP_ENV 设为 production 后应用
    kubectl apply -f k3s-prod.yaml
    ```
 
