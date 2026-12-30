@@ -9,7 +9,7 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4.2.2
+      - uses: actions/checkout@v7.0.1
       - name: Install Rust stable
         run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
       - name: Check formatting
